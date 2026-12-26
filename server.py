@@ -39,6 +39,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def add_private_network_header(request, call_next):
+    if request.method == "OPTIONS" and request.headers.get("access-control-request-private-network"):
+        response = JSONResponse(content={}, status_code=204)
+        response.headers["Access-Control-Allow-Origin"] = request.headers.get("origin") or "*"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = request.headers.get("access-control-request-headers") or "*"
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+        return response
+    response = await call_next(request)
+    response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
+
 # In-memory job tracker guarded by a lock
 _JOBS_LOCK = threading.Lock()
 _JOBS: Dict[str, Dict[str, Any]] = {}

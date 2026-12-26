@@ -1,6 +1,10 @@
 """
 Zero-console Windows launcher for Book OCR Studio.
-Starts the local FastAPI server invisibly (no DOS window!) and opens the modern web app.
+Supports:
+  - launch_studio.pyw                  -> start server if offline & open browser
+  - launch_studio.pyw --silent         -> start server silently (no browser)
+  - launch_studio.pyw bookocr://silent -> start server silently via custom protocol
+  - launch_studio.pyw bookocr://open   -> start server if offline & open browser via protocol
 """
 
 import os
@@ -48,7 +52,16 @@ def _start_server() -> None:
     )
 
 
+def _is_silent_mode(argv: list[str]) -> bool:
+    for arg in argv[1:]:
+        low = arg.strip().lower()
+        if low in ("--silent", "-s") or low.startswith("bookocr://silent"):
+            return True
+    return False
+
+
 def main() -> None:
+    silent = _is_silent_mode(sys.argv)
     if not _is_alive():
         _start_server()
         for _ in range(40):
@@ -56,7 +69,8 @@ def main() -> None:
                 break
             time.sleep(0.25)
 
-    webbrowser.open(URL)
+    if not silent:
+        webbrowser.open(URL)
 
 
 if __name__ == "__main__":
