@@ -5,6 +5,7 @@ const state = {
   activeBookName: null,
   activeBook: null,
   draftLevels: [],
+  draftTitles: [],
   dirty: false,
   scanMode: localStorage.getItem('book_ocr_scan_mode') === '1',
   pollTimer: null,
@@ -203,6 +204,7 @@ async function selectBook(bookName, resetDraft = true) {
     state.activeBook = detail;
     if (resetDraft || !state.dirty) {
       state.draftLevels = [...(detail.current_levels || detail.stage1_levels || [])];
+      state.draftTitles = (detail.heading_entries || []).map((e) => e.title || '');
       state.dirty = false;
     }
     renderWorkspace();
@@ -308,14 +310,26 @@ function renderWorkspace() {
 
   // TOC Studio
   const entries = b.heading_entries || [];
-  const showToc = b.status !== 'running' && entries.length > 0;
+  const showToc = b.status !== 'running' && (entries.length > 0 || (b.page_count > 0 && b.status === 'done'));
   $('tocStudio').classList.toggle('hidden', !showToc);
   if (showToc) {
-    renderTocList(entries, state.draftLevels);
+    const srcBadge = $('tocSourceBadge');
+    const pt = b.printed_toc_pages || [];
+    const ptLabel = pt.length === 1 ? `p.${pt[0]}` : (pt.length > 1 ? `p.${pt[0]}~${pt[pt.length - 1]}` : '');
+    if (b.toc_source === 'gemini_search' || b.toc_source === 'gemini') {
+      srcBadge.textContent = `✨ Gemini 완성${ptLabel ? ` · 인쇄 목차 ${ptLabel}` : ''}`;
+      srcBadge.classList.remove('hidden');
+    } else if (ptLabel) {
+      srcBadge.textContent = `📑 인쇄 목차 자동 감지 (${ptLabel})`;
+      srcBadge.classList.remove('hidden');
+    } else {
+      srcBadge.classList.add('hidden');
+    }
+    renderTocList(entries, state.draftLevels, state.draftTitles);
   }
 }
 
-function renderTocList(entries, levels) {
+function renderTocList(entries, levels, titles) {
   const list = $('tocList');
   list.innerHTML = '';
 
@@ -333,9 +347,17 @@ function renderTocList(entries, levels) {
 
     const titleWrap = document.createElement('div');
     titleWrap.className = 'toc-row-title';
-    const textSpan = document.createElement('span');
-    textSpan.textContent = e.title;
-    titleWrap.appendChild(textSpan);
+    const titleInput = document.createElement('input');
+    titleInput.type = 'text';
+    titleInput.className = 'toc-title-input';
+    titleInput.value = titles && titles[idx] !== undefined ? titles[idx] : (e.title || '');
+    titleInput.addEventListener('input', () => {
+      state.draftTitles[idx] = titleInput.value;
+      state.dirty = true;
+      $('dirtyBadge').classList.remove('hidden');
+      $('saveTocBtn').disabled = false;
+    });
+    titleWrap.appendChild(titleInput);
 
     // Visual font-height indicator
     const hBar = document.createElement('div');
@@ -366,7 +388,7 @@ function renderTocList(entries, levels) {
       btn.addEventListener('click', () => {
         state.draftLevels[idx] = opt.val;
         state.dirty = true;
-        renderTocList(entries, state.draftLevels);
+        renderTocList(entries, state.draftLevels, state.draftTitles);
       });
       btnGroup.appendChild(btn);
     });
@@ -528,6 +550,7 @@ $('applyJsonBtn').addEventListener('click', async () => {
     });
     state.activeBook = updated;
     state.draftLevels = [...(updated.current_levels || [])];
+    state.draftTitles = (updated.heading_entries || []).map((e) => e.title || '');
     state.dirty = false;
     $('geminiJsonInput').value = '';
     renderWorkspace();
@@ -539,6 +562,30 @@ $('applyJsonBtn').addEventListener('click', async () => {
   }
 });
 
+$('aiTocBtn').addEventListener('click', async () => {
+  if (!state.activeBookName) return;
+  const btn = $('aiTocBtn');
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '재구성 중...';
+  try {
+    const updated = await api(`/api/books/${encodeURIComponent(state.activeBookName)}/ai-toc`, {
+      method: 'POST',
+    });
+    state.activeBook = updated;
+    state.draftLevels = [...(updated.current_levels || [])];
+    state.draftTitles = (updated.heading_entries || []).map((e) => e.title || '');
+    state.dirty = false;
+    renderWorkspace();
+    showToast('인쇄 목차 + AI 검색 재구성 및 PDF · EPUB · MD 재생성 완료!');
+  } catch (err) {
+    showToast(err.message, 4000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prev;
+  }
+});
+
 $('saveTocBtn').addEventListener('click', async () => {
   if (!state.activeBookName || !state.dirty) return;
   $('saveTocBtn').disabled = true;
@@ -546,16 +593,63 @@ $('saveTocBtn').addEventListener('click', async () => {
     const updated = await api(`/api/books/${encodeURIComponent(state.activeBookName)}/toc`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ levels: state.draftLevels }),
+      body: JSON.stringify({ levels: state.draftLevels, titles: state.draftTitles }),
     });
     state.activeBook = updated;
     state.draftLevels = [...(updated.current_levels || [])];
+    state.draftTitles = (updated.heading_entries || []).map((e) => e.title || '');
     state.dirty = false;
     renderWorkspace();
     showToast('목차 변경사항 적용 및 재조립 완료!');
   } catch (err) {
     showToast(err.message, 3600);
     $('saveTocBtn').disabled = false;
+  }
+});
+
+async function loadGeminiSettings() {
+  try {
+    const s = await api('/api/settings');
+    const btn = $('geminiSettingsBtn');
+    const pill = $('geminiKeyStatus');
+    $('geminiModelSelect').value = s.gemini_model || 'gemini-2.5-flash';
+    if (s.has_gemini_key) {
+      btn.textContent = '✓ Gemini 연결됨';
+      btn.classList.add('connected');
+      pill.textContent = `연결됨 (${s.gemini_key_masked})`;
+      pill.classList.add('ok');
+    } else {
+      btn.textContent = '⚙ Gemini';
+      btn.classList.remove('connected');
+      pill.textContent = '미설정 (인쇄 목차 자동 감지 + Shift+Alt+G 사용 중)';
+      pill.classList.remove('ok');
+    }
+  } catch (_) {}
+}
+
+$('geminiSettingsBtn').addEventListener('click', async () => {
+  await loadGeminiSettings();
+  $('geminiApiKeyInput').value = '';
+  $('geminiModal').classList.remove('hidden');
+});
+$('closeGeminiBtn').addEventListener('click', () => $('geminiModal').classList.add('hidden'));
+$('geminiModalBackdrop').addEventListener('click', () => $('geminiModal').classList.add('hidden'));
+$('saveGeminiBtn').addEventListener('click', async () => {
+  const key = $('geminiApiKeyInput').value.trim();
+  const model = $('geminiModelSelect').value;
+  const payload = { gemini_model: model };
+  if (key) payload.gemini_api_key = key;
+  try {
+    await api('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    await loadGeminiSettings();
+    $('geminiModal').classList.add('hidden');
+    showToast('Gemini 설정이 저장되었습니다! [✨ AI 목차 재구성]을 눌러 보세요.');
+  } catch (err) {
+    showToast(err.message);
   }
 });
 
@@ -591,7 +685,7 @@ $('gitPullBtn').addEventListener('click', async () => {
 });
 
 (async function init() {
-  await Promise.all([loadHealth(), loadBooks()]);
+  await Promise.all([loadHealth(), loadBooks(), loadGeminiSettings()]);
   const params = new URLSearchParams(location.search);
   const requested = params.get('book');
   if (requested) {

@@ -351,6 +351,46 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.footer-btns { display: flex; gap: 5px; flex-shrink: 0; }
+.btn-sync.connected { border-color: var(--success); color: var(--success); }
+
+.toc-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.source-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--success-soft);
+  color: var(--success);
+}
+.toc-title-input {
+  width: 100%;
+  min-width: 140px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 3px 6px;
+  border-radius: 6px;
+  outline: none;
+}
+.toc-title-input:hover { border-color: var(--border); background: var(--surface); }
+.toc-title-input:focus { border-color: var(--accent); background: var(--surface); }
+
+.modal-sm { width: min(460px, 94vw); }
+.modal-body-pad { padding: 18px; }
+.modal-body-pad a { color: var(--accent); text-decoration: none; font-weight: 700; }
+.key-status {
+  display: inline-block;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.key-status.ok { background: var(--success-soft); color: var(--success); }
+
 .btn-sync {
   border: 1px solid var(--border);
   background: var(--surface);

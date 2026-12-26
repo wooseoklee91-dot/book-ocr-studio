@@ -76,9 +76,10 @@
       <!-- Footer -->
       <div class="sidebar-footer">
         <div id="hwPill" class="hw-pill">연결 중...</div>
-        <button id="gitPullBtn" class="btn-sync" title="GitHub에서 최신 업데이트 받기">
-          ↻ GitHub 동기화
-        </button>
+        <div class="footer-btns">
+          <button id="geminiSettingsBtn" class="btn-sync" title="Gemini API + Google 검색 목차 자동 완성 설정">⚙ Gemini</button>
+          <button id="gitPullBtn" class="btn-sync" title="GitHub에서 최신 업데이트 받기">↻ 동기화</button>
+        </div>
       </div>
     </aside>
 
@@ -223,10 +224,14 @@
         <section id="tocStudio" class="panel toc-studio hidden">
           <div class="panel-header">
             <div>
-              <h3>스트럭처링 스튜디오 (목차 편집 · 제미나이 검토)</h3>
-              <p class="muted">OCR을 다시 돌리지 않고 <strong>1~2초 만에</strong> PDF 북마크 · EPUB · MD를 재조립합니다.</p>
+              <div class="toc-title-row">
+                <h3>스트럭처링 스튜디오 (목차 편집 · 제미나이 검색)</h3>
+                <span id="tocSourceBadge" class="source-pill hidden"></span>
+              </div>
+              <p class="muted">인쇄된 차례 페이지 자동 감지 + 제미나이 Google 검색으로 정식 목차를 만들고, <strong>OCR 재실행 없이</strong> PDF · EPUB · MD를 재조립합니다.</p>
             </div>
             <div class="toc-header-actions">
+              <button id="aiTocBtn" class="btn btn-accent" title="인쇄된 목차 + Gemini Google 검색으로 목차와 본문 띄어쓰기를 다시 구성합니다">✨ AI 목차 재구성</button>
               <span id="dirtyBadge" class="dirty-badge hidden">변경됨</span>
               <button id="saveTocBtn" class="btn btn-primary" disabled>변경사항 즉시 적용</button>
             </div>
@@ -236,14 +241,14 @@
           <div class="gemini-bar">
             <div class="gemini-bar-head">
               <div>
-                <strong>무료 제미나이(<code>Shift+Alt+G</code>) 목차 검토</strong>
-                <span class="muted"> · 1) 프롬프트 복사 → 2) Shift+Alt+G에 붙여넣고 Enter → 3) 응답 JSON 붙여넣기</span>
+                <strong>무료 제미나이(<code>Shift+Alt+G</code>) 정밀 목차 검토</strong>
+                <span class="muted"> · 책 제목 + 인쇄 차례 + 페이지 색인 포함 → 웹 검색·오탈자 교정 JSON 반영</span>
               </div>
               <button id="copyPromptBtn" class="btn btn-secondary">📋 프롬프트 복사</button>
             </div>
             <div class="gemini-input-row">
-              <textarea id="geminiJsonInput" rows="2" placeholder='제미나이가 출력한 JSON 배열([{"id": 0, "level": 1}, ...])을 여기에 붙여넣으세요.'></textarea>
-              <button id="applyJsonBtn" class="btn btn-accent">JSON 반영 &amp;<br/>1초 재조립</button>
+              <textarea id="geminiJsonInput" rows="2" placeholder='제미나이가 출력한 JSON 배열([{"level": 1, "title": "머리말", "page": 11}, ...])을 붙여넣으세요.'></textarea>
+              <button id="applyJsonBtn" class="btn btn-accent">JSON 반영 &amp;<br/>즉시 재조립</button>
             </div>
           </div>
 
@@ -261,6 +266,38 @@
         </section>
       </section>
     </main>
+  </div>
+
+  <!-- Gemini API Settings Modal -->
+  <div id="geminiModal" class="modal hidden">
+    <div class="modal-backdrop" id="geminiModalBackdrop"></div>
+    <div class="modal-dialog modal-sm">
+      <div class="modal-head">
+        <h3>⚙ Gemini API + Google 검색 설정</h3>
+        <button id="closeGeminiBtn" class="btn btn-ghost">닫기</button>
+      </div>
+      <div class="modal-body-pad">
+        <p class="muted" style="margin-bottom:12px;">
+          무료 API 키를 한 번만 저장하면 변환할 때마다 <strong>인쇄된 목차 + Google 검색</strong>으로 정식 목차와 오탈자를 자동 완성합니다.
+          키가 없으면 인쇄 목차 자동 매칭 + <code>Shift+Alt+G</code> 복사 방식으로 동작합니다.
+        </p>
+        <div id="geminiKeyStatus" class="key-status">미설정</div>
+        <label class="opt" style="margin-top:10px;">
+          <span>GEMINI_API_KEY (<a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">무료 발급</a>)</span>
+          <input id="geminiApiKeyInput" type="password" placeholder="AIza..." autocomplete="off" />
+        </label>
+        <label class="opt" style="margin-top:10px;">
+          <span>모델 선택</span>
+          <select id="geminiModelSelect">
+            <option value="gemini-2.5-flash">gemini-2.5-flash (빠름 · 무료 한도 넉넉, 권장)</option>
+            <option value="gemini-2.5-pro">gemini-2.5-pro (정밀 추론)</option>
+          </select>
+        </label>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+          <button id="saveGeminiBtn" class="btn btn-accent">저장하기</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Markdown Preview Modal -->

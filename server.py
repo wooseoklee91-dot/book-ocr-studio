@@ -232,7 +232,46 @@ def _start_book_job(
 
 class TocUpdatePayload(BaseModel):
     levels: Optional[List[int]] = None
+    titles: Optional[List[str]] = None
     reviewed_json: Optional[str] = None
+
+
+class SettingsPayload(BaseModel):
+    gemini_api_key: Optional[str] = None
+    gemini_model: Optional[str] = None
+
+
+def _save_env_vars(updates: Dict[str, str]) -> None:
+    env_path = os.path.join(SCRIPT_DIR, ".env")
+    lines: List[str] = []
+    if os.path.isfile(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    remaining = dict(updates)
+    new_lines: List[str] = []
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k in remaining:
+                new_lines.append(f"{k}={remaining.pop(k)}")
+                continue
+        new_lines.append(ln)
+    for k, v in remaining.items():
+        new_lines.append(f"{k}={v}")
+    with open(env_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(new_lines) + "\n")
+    for k, v in updates.items():
+        os.environ[k] = v
+
+
+def _mask_key(key: str) -> str:
+    k = (key or "").strip()
+    if not k:
+        return ""
+    if len(k) <= 8:
+        return "****"
+    return f"{k[:4]}...{k[-4:]}"
 
 
 class ResumePayload(BaseModel):
@@ -254,6 +293,29 @@ def api_health() -> Dict[str, Any]:
         "output_root": OUTPUT_ROOT,
         "git_commit": _get_git_commit(),
     }
+
+
+@app.get("/api/settings")
+def api_get_settings() -> Dict[str, Any]:
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    return {
+        "has_gemini_key": bool(key),
+        "gemini_key_masked": _mask_key(key),
+        "gemini_model": model,
+    }
+
+
+@app.post("/api/settings")
+def api_save_settings(payload: SettingsPayload) -> Dict[str, Any]:
+    updates: Dict[str, str] = {}
+    if payload.gemini_api_key is not None:
+        updates["GEMINI_API_KEY"] = payload.gemini_api_key.strip()
+    if payload.gemini_model is not None and payload.gemini_model.strip():
+        updates["GEMINI_MODEL"] = payload.gemini_model.strip()
+    if updates:
+        _save_env_vars(updates)
+    return api_get_settings()
 
 
 @app.get("/api/books")
@@ -373,6 +435,8 @@ def api_get_book(book_name: str) -> Dict[str, Any]:
     current_levels: List[int] = []
     stage1_levels: List[int] = []
     toc_prompt = ""
+    printed_toc_pages: List[int] = []
+    toc_source = "auto"
 
     if os.path.isfile(meta_path):
         try:
@@ -381,8 +445,18 @@ def api_get_book(book_name: str) -> Dict[str, Any]:
             heading_entries = meta.get("heading_entries") or []
             stage1_levels = meta.get("stage1_levels") or []
             current_levels = meta.get("current_levels") or stage1_levels
-            if heading_entries:
-                toc_prompt = lp._build_manual_toc_prompt(heading_entries, current_levels)
+            printed_toc_pages = meta.get("printed_toc_pages") or []
+            toc_source = meta.get("toc_source") or "auto"
+            per_page_md = meta.get("per_page_md") or []
+            printed_toc_text = meta.get("printed_toc_text") or ""
+            toc_prompt = lp._build_manual_toc_prompt(
+                heading_entries,
+                current_levels,
+                book_name=summary["name"],
+                printed_toc_pages=printed_toc_pages,
+                printed_toc_text=printed_toc_text,
+                per_page_md=per_page_md,
+            )
         except Exception:
             pass
 
@@ -400,6 +474,8 @@ def api_get_book(book_name: str) -> Dict[str, Any]:
         "stage1_levels": stage1_levels,
         "current_levels": current_levels,
         "toc_prompt": toc_prompt,
+        "printed_toc_pages": printed_toc_pages,
+        "toc_source": toc_source,
         "md_preview": md_preview,
         "book_dir": bdir,
     })
@@ -445,11 +521,33 @@ def api_update_toc(book_name: str, payload: TocUpdatePayload) -> Dict[str, Any]:
         if payload.reviewed_json and payload.reviewed_json.strip():
             lp.apply_reviewed_toc(bdir, payload.reviewed_json)
         elif payload.levels is not None:
-            lp.apply_level_list(bdir, payload.levels)
+            lp.apply_level_list(bdir, payload.levels, titles=payload.titles)
         else:
             raise HTTPException(status_code=400, detail="levels 또는 reviewed_json 중 하나를 보내 주세요.")
     except HTTPException:
         raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    return api_get_book(book_name)
+
+
+@app.post("/api/books/{book_name}/ai-toc")
+def api_ai_toc(book_name: str) -> Dict[str, Any]:
+    bdir = _book_dir(book_name)
+    if not os.path.isdir(bdir):
+        raise HTTPException(status_code=404, detail="책을 찾을 수 없습니다.")
+
+    with _JOBS_LOCK:
+        if (_JOBS.get(os.path.basename(bdir)) or {}).get("running"):
+            raise HTTPException(status_code=409, detail="변환 작업이 끝난 뒤 AI 목차 재구성을 실행할 수 있습니다.")
+
+    try:
+        lp.reprocess_book_structure(
+            bdir,
+            gemini_key=os.environ.get("GEMINI_API_KEY", ""),
+            gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

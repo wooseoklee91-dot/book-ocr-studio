@@ -501,16 +501,76 @@ def _select_and_prewarm_backend(requested_backend: str = "auto", scan_mode: bool
     raise RuntimeError(f"사용 가능한 OCR 엔진을 초기화하지 못했습니다: {last_err}")
 
 
+_FOOTNOTE_BOX_RE = re.compile(r"^(?:\d{1,3}\)?|\[\d{1,3}\]|\(\d{1,3}\))$")
+_VIEWER_FOOTER_INLINE_RE = re.compile(r"\s*[ⓘiI1l]?\s*\d{1,3}\s*%\s*/[^\n]{0,80}")
+_DANGLING_HEADING_START_RE = re.compile(
+    r"^(?:하기|들은|록|님의|해서|리가|족과|함으로|러므로|령을|임이|식하자|기를|도하라|것이다|의한다|인\b|야\s|신\s+후|수\s+있는가|고\s+있는가|"
+    r"(?:을|를|은|는|의|에|에서|에게|으로|로|와|과|도|만|며|면|지만|는데|습니다|니다|었다|았다|였다)(?:\s|$))"
+)
+_SENTENCE_END_FN_RE = re.compile(r"(?:다|요|죠|라|까|가|자|나|네|세|소|오|어|아|지|게|고|며|면)\s*[.?!…]\s*(?:[”’\"']\s*)?(?:\d{1,3}\)?\s*)?$")
+_HEADING_VALID_PREFIX_RE = re.compile(
+    r"^(?:제\s*\d+\s*[부편권장절]|Part\s+[IVX\d]+|Chapter\s+\d+|(?:I{1,3}|IV|V|VI{0,3})[A-F](?:[\s.|:\-]|$)|부록|\d+\s*[.|:\)]\s*\S)",
+    re.IGNORECASE,
+)
+
+
+def _is_footnote_box(txt: str) -> bool:
+    return bool(_FOOTNOTE_BOX_RE.match((txt or "").strip()))
+
+
+def _strip_trailing_fn_marker(txt: str) -> str:
+    return re.sub(r"\s*\d{1,3}\)\s*$", "", (txt or "").strip()).strip()
+
+
+def _is_probable_heading(txt: str) -> bool:
+    """Reject body sentences, footnote fragments, URLs, viewer footers, and tiny ASCII logos."""
+    t = (txt or "").strip()
+    if not t or len(t) < 2 or len(t) > 75:
+        return False
+    if _VIEWER_FOOTER_RE.match(t) or re.search(r"\d{1,3}\s*%\s*/", t):
+        return False
+    if re.search(r"(?:https?://|www\.)", t, re.IGNORECASE):
+        return False
+    if re.fullmatch(r"[\d\s\-·|/.,:;!?()\[\]\"'“”‘’]+", t):
+        return False
+    # Tiny pure-ASCII publisher logos (e.g. "IVp"), while keeping Roman part markers like "IIB"
+    if re.fullmatch(r"[A-Za-z]{2,4}", t) and not re.fullmatch(r"(?:I{1,3}|IV|V|VI{0,3})[A-F]?", t):
+        return False
+
+    t_clean = _strip_trailing_fn_marker(t)
+    if not t_clean or len(t_clean) < 2:
+        return False
+
+    has_prefix = bool(_HEADING_VALID_PREFIX_RE.match(t_clean))
+    # Reject explicit sentence endings with punctuation or quoted sentence endings
+    if _SENTENCE_END_FN_RE.search(t) or re.search(r"[.?!…]\s*[”’\"']?\s*\d{0,3}\)?$", t):
+        if not (has_prefix and re.fullmatch(r"(?:제\s*\d+\s*장|\d+\.)", t_clean)):
+            # Allow numbered items ending in '?' only if they look like section headings; reject prose questions
+            if not re.search(r"\?\s*$", t_clean) or len(t_clean) < 12 or re.search(r"(?:있는가|무엇인가|인가|는가)\?$", t_clean):
+                return False
+    if re.search(r"[”’\"']\s*\d{1,3}\)?$", t):
+        return False
+    if not has_prefix and _DANGLING_HEADING_START_RE.match(t_clean):
+        return False
+    # Reject lines that look like a Korean sentence ending in a period-less verb fragment + footnote
+    if not has_prefix and re.search(r"\d{1,3}\)$", t) and re.search(r"(?:다|요|라|함|됨)\s*\d{1,3}\)$", t):
+        return False
+    # Reject trailing unmatched comma or quote-inside-prose
+    if t_clean.endswith((",", ";")):
+        return False
+    return True
+
+
 def _rapidocr_output_to_markdown(
     output: Any,
     page_height: int,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """
     Convert RapidOCROutput (.boxes, .txts, .scores) into structured Markdown + heading bbox metadata.
-    - Drops isolated running headers / page numbers in top/bottom 6% margin
-    - Clusters boxes into horizontal reading-order lines
-    - Detects headings by median text height ratio (# >= 1.40x, ## >= 1.18x)
-    - Records line_h_ratio and y_ratio for Stage 3 visual hierarchy clustering
+    - Drops isolated running headers / page numbers in top/bottom 6% margin & viewer progress footers
+    - Excludes superscript footnote markers from line height calculation (prevents fake headings!)
+    - Preserves intra-page line breaks so Stage 3 repairs EVERY wrapped Korean seam
+    - Merges consecutive wrapped heading lines & filters out probable non-headings
     """
     boxes = getattr(output, "boxes", None)
     txts = getattr(output, "txts", None)
@@ -553,7 +613,8 @@ def _rapidocr_output_to_markdown(
                 line["y0"] = min(line["y0"], it["y0"])
                 line["y1"] = max(line["y1"], it["y1"])
                 line["yc"] = (line["y0"] + line["y1"]) * 0.5
-                line["h"] = max(line["h"], it["h"])
+                if not _is_footnote_box(it["text"]):
+                    line["h"] = max(line["h"], it["h"])
                 placed = True
                 break
         if not placed:
@@ -569,13 +630,18 @@ def _rapidocr_output_to_markdown(
     for line in lines:
         line["items"].sort(key=lambda it: it["x0"])
         joined = " ".join(it["text"] for it in line["items"]).strip()
-        if joined:
-            line_rows.append({
-                "text": joined,
-                "y0": line["y0"],
-                "y1": line["y1"],
-                "h": float(np.median([it["h"] for it in line["items"]])),
-            })
+        if not joined:
+            continue
+        if _VIEWER_FOOTER_RE.match(joined):
+            continue
+        non_fn_h = [it["h"] for it in line["items"] if not _is_footnote_box(it["text"])]
+        use_h = float(np.median(non_fn_h if non_fn_h else [it["h"] for it in line["items"]]))
+        line_rows.append({
+            "text": joined,
+            "y0": line["y0"],
+            "y1": line["y1"],
+            "h": use_h,
+        })
 
     if not line_rows:
         return "", []
@@ -585,11 +651,13 @@ def _rapidocr_output_to_markdown(
     headings_meta: List[Dict[str, Any]] = []
     cur_para: List[str] = []
     prev_y1 = None
+    prev_heading: Optional[Dict[str, Any]] = None
     safe_page_h = max(1.0, float(page_height))
 
     def flush_para():
         if cur_para:
-            blocks.append(" ".join(cur_para).strip())
+            # Keep intra-page newlines so clean_korean_markdown repairs EVERY wrapped seam
+            blocks.append("\n".join(cur_para).strip())
             cur_para.clear()
 
     for row in line_rows:
@@ -597,23 +665,35 @@ def _rapidocr_output_to_markdown(
         gap = (row["y0"] - prev_y1) if prev_y1 is not None else 0.0
         txt = row["text"]
 
-        if ratio >= 1.40 and len(txt) <= 80:
+        is_big_candidate = ratio >= 1.18 and len(txt) <= 85 and _is_probable_heading(txt)
+        if is_big_candidate:
+            # Merge consecutive wrapped heading lines of similar font height
+            if (
+                prev_heading is not None
+                and 0.78 <= (prev_heading["h"] / max(1.0, row["h"])) <= 1.28
+                and gap <= max(prev_heading["h"], row["h"]) * 1.25
+                and len(prev_heading["title"]) + len(txt) <= 90
+            ):
+                merged_title = _join_korean_seam(prev_heading["title"], txt, kiwi=None)
+                level_mark = "#" if prev_heading["ratio"] >= 1.40 else "##"
+                blocks[-1] = f"{level_mark} {merged_title}"
+                prev_heading["title"] = merged_title
+                prev_heading["y1"] = row["y1"]
+                headings_meta[-1]["title"] = merged_title
+                prev_y1 = row["y1"]
+                continue
+
             flush_para()
-            blocks.append(f"# {txt}")
+            level_mark = "#" if ratio >= 1.40 else "##"
+            blocks.append(f"{level_mark} {txt}")
             headings_meta.append({
                 "title": txt,
                 "line_h_ratio": round(row["h"] / safe_page_h, 5),
                 "y_ratio": round(row["y0"] / safe_page_h, 4),
             })
-        elif ratio >= 1.18 and len(txt) <= 90:
-            flush_para()
-            blocks.append(f"## {txt}")
-            headings_meta.append({
-                "title": txt,
-                "line_h_ratio": round(row["h"] / safe_page_h, 5),
-                "y_ratio": round(row["y0"] / safe_page_h, 4),
-            })
+            prev_heading = {"title": txt, "h": row["h"], "ratio": ratio, "y1": row["y1"]}
         else:
+            prev_heading = None
             if prev_y1 is not None and gap > median_h * 1.45:
                 flush_para()
             cur_para.append(txt)
@@ -823,6 +903,457 @@ def run_rapidocr_parallel(
 
 
 # ---------------------------------------------------------------------------
+# Printed TOC Auto-Detection, OCR Normalization & Monotonic Body Matching
+# ---------------------------------------------------------------------------
+_TOC_HEADER_LINE_RE = re.compile(
+    r"^(?:#{1,3}\s*)?(?:차\s*례|목\s*차|Contents|Table\s+of\s+Contents)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_viewer_footers_text(text: str) -> str:
+    if not text:
+        return ""
+    return _VIEWER_FOOTER_INLINE_RE.sub("", text).strip()
+
+
+def _char_bigrams(s: str) -> set:
+    k = _norm_title_key(s)
+    if len(k) < 2:
+        return {k} if k else set()
+    return {k[i : i + 2] for i in range(len(k) - 1)}
+
+
+def _title_similarity(needle: str, haystack: str) -> float:
+    nk = _norm_title_key(needle)
+    hk = _norm_title_key(haystack)
+    if not nk or not hk:
+        return 0.0
+    if nk == hk:
+        return 1.0
+    if nk in hk:
+        return 0.94
+    nb = _char_bigrams(nk)
+    hb = _char_bigrams(hk)
+    if not nb or not hb:
+        return 0.0
+    return len(nb & hb) / float(len(nb))
+
+
+def _strip_toc_prefix(title: str) -> str:
+    """Extract core title without leading part/chapter/number prefix for fuzzy body matching."""
+    t = re.sub(r"^\s*(?:제\s*)?\d+\s*[부편권장절]\s*[.:|\-]\s*", "", title).strip()
+    t = re.sub(r"^\s*(?:I{1,3}|IV|V|VI{0,3})[A-F]\s*[.|:\-]\s*", "", t, flags=re.IGNORECASE).strip()
+    t = re.sub(r"^\s*부록\s*\d*\s*[:.|\-]\s*", "", t).strip()
+    t = re.sub(r"^\s*\d+\s*[.|:\-]\s*", "", t).strip()
+    return t or title.strip()
+
+
+def _detect_printed_toc_pages(per_page_md: List[str]) -> Tuple[List[int], str]:
+    """Detect printed TOC page(s) (e.g., 차례 / 목차 / Contents) in the front matter of a book."""
+    scan_limit = min(len(per_page_md), max(14, min(30, len(per_page_md) // 5)))
+    toc_pages: List[int] = []
+
+    for i in range(scan_limit):
+        raw = _strip_viewer_footers_text(per_page_md[i] or "")
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        is_toc_start = any(_TOC_HEADER_LINE_RE.match(ln) for ln in lines[:4])
+        if not is_toc_start:
+            continue
+
+        toc_pages.append(i + 1)
+        # Include immediately following continuation pages while TOC-like markers remain dense
+        for j in range(i + 1, min(i + 4, len(per_page_md))):
+            nxt_raw = _strip_viewer_footers_text(per_page_md[j] or "")
+            if not nxt_raw:
+                continue
+            period_cnt = len(re.findall(r"(?:다|요|니다)\.", nxt_raw))
+            toc_marker_cnt = len(
+                re.findall(
+                    r"(?:\||부록\s*\d|(?:I{1,3}|IV|V)[A-F]\s*\||(?:10|[1-9])\s*\||서론|결론|부\.\s*우리가|\b[A-F]\s*\|)",
+                    nxt_raw,
+                )
+            )
+            if toc_marker_cnt >= 2 and period_cnt <= 2:
+                toc_pages.append(j + 1)
+            else:
+                break
+        break
+
+    toc_text = "\n".join(_strip_viewer_footers_text(per_page_md[p - 1]) for p in toc_pages).strip()
+    return toc_pages, toc_text
+
+
+def _space_toc_title_if_needed(title: str, kiwi=None) -> str:
+    """Restore clean Korean word spacing inside printed TOC titles squashed by OCR."""
+    if not title or kiwi is None:
+        return title
+    hangul_len = len(re.findall(r"[가-힣]", title))
+    space_cnt = title.count(" ")
+    if hangul_len >= 8 and space_cnt < hangul_len / 6.0:
+        try:
+            # Preserve prefix (e.g. "1. ", "IIA. ", "부록 1: ")
+            m = re.match(r"^((?:제\s*)?\d+\s*부\.|\d+\.|(?:I{1,3}|IV|V)[A-F]\.|부록\s*\d+:)\s*(.+)$", title)
+            if m:
+                prefix, body = m.group(1), m.group(2)
+                spaced = kiwi.space(body.replace(":", ": "), reset_whitespace=False)
+                spaced = re.sub(r"\s*:\s*", ": ", spaced).strip()
+                return f"{prefix} {spaced}"
+            spaced = kiwi.space(title.replace(":", ": "), reset_whitespace=False)
+            return re.sub(r"\s*:\s*", ": ", spaced).strip()
+        except Exception:
+            pass
+    return title
+
+
+def _parse_printed_toc_items(toc_raw_text: str) -> List[Dict[str, Any]]:
+    """
+    Parse dense OCR'd Korean TOC text (e.g. pages 9-10 of 케이프타운 서약) into clean ordered entries
+    with OCR artifact fixes (pipes, broken Roman prefixes like IB/E -> IIB/IIE, 1|..10|, 부록 1..3).
+    """
+    if not toc_raw_text:
+        return []
+
+    kiwi = None
+    try:
+        from kiwipiepy import Kiwi
+        kiwi = Kiwi()
+    except Exception:
+        kiwi = None
+
+    text = toc_raw_text
+    text = re.sub(r"^#{1,3}\s*", "", text, flags=re.MULTILINE)
+    text = _strip_viewer_footers_text(text)
+    text = text.replace("\n", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+
+    # Fix common OCR typos in Korean printed TOCs
+    text = re.sub(r"검손", "겸손", text)
+
+    # Remove leading header word "차례" / "목차"
+    text = re.sub(r"^(?:차\s*례|목\s*차|Contents|Table\s+of\s+Contents)\s+", "", text, flags=re.IGNORECASE).strip()
+
+    # Insert clear entry boundaries before structural markers
+    boundary_patterns = [
+        r"(?=(?:^|\s)(?:머리말|서문|서론|결론|맺는말|에필로그|추천의\s*글|추천사|프롤로그)(?=\s|$))",
+        r"(?=(?:^|\s)(?:제\s*)?\d+\s*부\.)",
+        r"(?=(?:^|\s)부\.\s*\S)",
+        r"(?=(?:^|\s)(?:10|[1-9])\s*\|\s*)",
+        r"(?=(?:^|\s)(?:I{1,3}|IV|V)[A-F]\s*\|)",
+        r"(?=(?:^|\s)(?:IB|IC|ID|IE|IF|E)\s*\|)",
+        r"(?=(?:^|\s)부록(?:\s*\d+\s*:|\s+부록|\s*$))",
+        r"(?=(?:^|\s)부록\s*\d+\s*:)",
+    ]
+    for pat in boundary_patterns:
+        text = re.sub(pat, "\n", text)
+
+    raw_chunks = [c.strip(" .") for c in text.splitlines() if c.strip()]
+
+    items: List[Dict[str, Any]] = []
+    seen_part_count = 0
+    in_part2 = False
+    in_appendix = False
+    last_roman_prefix = ""
+
+    for chunk in raw_chunks:
+        c = re.sub(r"\s+", " ", chunk).strip()
+        if not c or _TOC_HEADER_LINE_RE.match(c):
+            continue
+        c = re.sub(r"\s+\d{1,4}$", "", c).strip()
+        c = re.sub(r"\s*\|\s*", ". ", c)
+
+        if c == "부록":
+            in_appendix = True
+            items.append({"level": 1, "title": "부록", "raw": chunk, "is_group": True})
+            continue
+
+        if re.match(r"^(?:제\s*)?1\s*부\.", c):
+            seen_part_count = 1
+            in_part2 = False
+            in_appendix = False
+            title = re.sub(r"^(?:제\s*)?1\s*부\.\s*", "1부. ", c)
+            items.append({"level": 1, "title": _space_toc_title_if_needed(title, kiwi), "raw": chunk})
+            continue
+        if re.match(r"^(?:제\s*)?2\s*부\.", c) or (seen_part_count >= 1 and re.match(r"^부\.\s*", c)):
+            seen_part_count = 2
+            in_part2 = True
+            in_appendix = False
+            last_roman_prefix = "II"
+            title = re.sub(r"^(?:(?:제\s*)?2\s*)?부\.\s*", "2부. ", c)
+            items.append({"level": 1, "title": _space_toc_title_if_needed(title, kiwi), "raw": chunk})
+            continue
+
+        m_app = re.match(r"^부록\s*(\d+)\s*[:.\-]\s*(.+)$", c)
+        if m_app:
+            in_appendix = True
+            num = m_app.group(1)
+            rest = m_app.group(2).strip()
+            title = f"부록 {num}: {rest}"
+            items.append({
+                "level": 2 if any(x.get("title") == "부록" for x in items) else 1,
+                "title": _space_toc_title_if_needed(title, kiwi),
+                "raw": chunk,
+            })
+            continue
+
+        m_rom = re.match(r"^(I{1,3}|IV|V)?([A-F])\.\s*(.+)$", c)
+        if m_rom and (m_rom.group(1) or in_part2):
+            prefix = m_rom.group(1) or last_roman_prefix or "II"
+            if len(prefix) == 1 and last_roman_prefix == "II":
+                prefix = "II"
+            letter = m_rom.group(2)
+            rest = m_rom.group(3).strip()
+            last_roman_prefix = prefix
+            title = f"{prefix}{letter}. {rest}"
+            items.append({"level": 2, "title": _space_toc_title_if_needed(title, kiwi), "raw": chunk})
+            continue
+
+        m_num = re.match(r"^(\d{1,2})\.\s*(.+)$", c)
+        if m_num and not in_appendix:
+            n = int(m_num.group(1))
+            rest = m_num.group(2).strip()
+            lvl = 2 if seen_part_count >= 1 else 1
+            title = f"{n}. {rest}"
+            items.append({"level": lvl, "title": _space_toc_title_if_needed(title, kiwi), "raw": chunk})
+            continue
+
+        if _FRONT_BACK_MATTER_RE.match(c) or c in ("서론", "결론", "머리말", "서문", "추천의 글"):
+            lvl = 2 if (c == "서론" and in_part2) else 1
+            if c == "결론":
+                in_part2 = False
+            items.append({"level": lvl, "title": c, "raw": chunk})
+            continue
+
+        if len(c) >= 2 and len(c) <= 70:
+            lvl = 2 if (seen_part_count >= 1 or in_part2 or in_appendix) else 1
+            items.append({"level": lvl, "title": _space_toc_title_if_needed(c, kiwi), "raw": chunk})
+
+    if kiwi is not None:
+        del kiwi
+
+    cleaned: List[Dict[str, Any]] = []
+    for it in items:
+        t = re.sub(r"\s+", " ", it["title"]).strip()
+        if not t or (cleaned and _norm_title_key(cleaned[-1]["title"]) == _norm_title_key(t)):
+            continue
+        cleaned.append({"level": it["level"], "title": t, "is_group": bool(it.get("is_group"))})
+    return cleaned
+
+
+def _extract_prefix_token(title: str) -> Optional[str]:
+    """Return distinctive leading marker (e.g. '1', '10', 'IIA', '부록1') for exact matching."""
+    t = title.strip()
+    m = re.match(r"^부록\s*(\d+)", t)
+    if m:
+        return f"부록{m.group(1)}"
+    m = re.match(r"^(I{1,3}|IV|V)([A-F])\b", t)
+    if m:
+        return f"{m.group(1)}{m.group(2)}"
+    m = re.match(r"^(\d{1,2})\.\s+", t)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _find_best_page_for_toc_item(
+    title: str,
+    per_page_md: List[str],
+    start_page: int,
+    max_jump: Optional[int] = None,
+) -> Tuple[Optional[int], float, float]:
+    """
+    Locate a printed TOC entry on body pages strictly >= start_page.
+    Enforces exact prefix matching when present and strong normalized similarity so
+    body mentions or neighboring chapters never steal a match.
+    """
+    total = len(per_page_md)
+    if start_page > total:
+        return None, 0.0, 0.0
+
+    end_page = min(total, start_page + max_jump) if max_jump else total
+    core = _strip_toc_prefix(title)
+    core_k = _norm_title_key(core)
+    short_title = len(core_k) <= 3
+    prefix_tok = _extract_prefix_token(title)
+
+    best_page = None
+    best_score = -1.0
+    best_y = 0.0
+
+    for pnum in range(start_page, end_page + 1):
+        raw = _strip_viewer_footers_text(per_page_md[pnum - 1] or "")
+        if not raw:
+            continue
+        raw_lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if not raw_lines:
+            continue
+
+        top_n = min(6, len(raw_lines))
+        page_best = 0.0
+        page_y = 0.5
+        for li in range(top_n):
+            raw_ln = raw_lines[li]
+            is_md_head = raw_ln.startswith("#")
+            clean_ln = re.sub(r"^#{1,3}\s*", "", raw_ln).strip()
+            cands = [(clean_ln, is_md_head)]
+            if li + 1 < len(raw_lines):
+                nxt_raw = raw_lines[li + 1]
+                nxt_clean = re.sub(r"^#{1,3}\s*", "", nxt_raw).strip()
+                if len(clean_ln) + len(nxt_clean) <= len(title) + 22:
+                    cands.append((clean_ln + " " + nxt_clean, is_md_head or nxt_raw.startswith("#")))
+
+            for cand, head_flag in cands:
+                # Reject overly long prose paragraphs when checking titles
+                if not short_title and len(cand) > len(title) + 26:
+                    continue
+                cand_k = _norm_title_key(cand)
+                if short_title:
+                    if cand_k == core_k or (len(cand_k) <= len(core_k) + 2 and core_k in cand_k):
+                        sim = 1.0
+                    else:
+                        continue
+                else:
+                    sim_core = _title_similarity(core, cand)
+                    if sim_core < 0.80:
+                        continue
+                    sim = sim_core
+
+                    # If the TOC title has a distinctive prefix (e.g. '3.', '5.', 'IIA.', '부록 2'),
+                    # reward exact prefix match strongly and penalize prefix-less prose mentions!
+                    if prefix_tok is not None:
+                        if prefix_tok.startswith("부록"):
+                            num = prefix_tok[2:]
+                            has_pfx = bool(re.match(rf"^부록\s*{num}\b", cand))
+                        elif re.match(r"^[IV]+[A-F]$", prefix_tok):
+                            has_pfx = bool(re.match(rf"^{prefix_tok}\b", cand, re.IGNORECASE))
+                        else:
+                            has_pfx = bool(re.match(rf"^{prefix_tok}(?:[\s.|:\-]|(?=[가-힣]))", cand))
+                        if has_pfx:
+                            sim += 0.25
+                        elif not head_flag:
+                            sim -= 0.18
+
+                pos_bonus = 0.16 if li == 0 else (0.10 if li <= 2 else 0.03)
+                head_bonus = 0.10 if head_flag else 0.0
+                score = sim + pos_bonus + head_bonus
+                if score > page_best:
+                    page_best = score
+                    page_y = round(min(0.95, 0.08 + li * 0.08), 3)
+
+        min_accept = 0.95 if short_title else 0.92
+        if page_best >= min_accept:
+            jump_pen = 0.0012 * (pnum - start_page)
+            adj = page_best - jump_pen
+            if adj > best_score:
+                best_score = adj
+                best_page = pnum
+                best_y = page_y
+                # Exact top-of-page heading with prefix match -> lock in immediately
+                if page_best >= 1.25:
+                    break
+
+    return best_page, best_y, best_score
+
+
+def _match_printed_toc_to_body(
+    toc_items: List[Dict[str, Any]],
+    per_page_md: List[str],
+    toc_page_nums: List[int],
+) -> List[Dict[str, Any]]:
+    """
+    Build authoritative hierarchical TOC from printed TOC + pre-TOC front matter + back matter.
+    Strictly skips printed TOC pages themselves and enforces strictly advancing body page order.
+    """
+    body_start = (max(toc_page_nums) + 1) if toc_page_nums else 1
+    toc_page_set = set(toc_page_nums)
+    result: List[Dict[str, Any]] = []
+
+    first_toc_p = min(toc_page_nums) if toc_page_nums else 1
+    for pnum in range(2, first_toc_p):
+        raw = _strip_viewer_footers_text(per_page_md[pnum - 1] or "")
+        for ln in raw.splitlines()[:3]:
+            m = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln.strip())
+            if m:
+                t = re.sub(r"[*_`]+", "", m.group(2)).strip()
+                if _is_probable_heading(t) and t not in ("차례", "목차"):
+                    result.append({
+                        "id": len(result),
+                        "level": 1,
+                        "title": t,
+                        "page_num": pnum,
+                        "line_h_ratio": 0.05,
+                        "y_ratio": 0.1,
+                        "source": "front_matter",
+                    })
+                    break
+
+    cursor = body_start
+    pending_group: Optional[Dict[str, Any]] = None
+    for idx, item in enumerate(toc_items):
+        if item.get("is_group"):
+            pending_group = item
+            continue
+
+        core_k = _norm_title_key(_strip_toc_prefix(item["title"]))
+        max_jump = 35 if len(core_k) <= 3 else (95 if idx < len(toc_items) - 3 else None)
+        pnum, y_ratio, score = _find_best_page_for_toc_item(item["title"], per_page_md, cursor, max_jump=max_jump)
+        if pnum is None and max_jump is not None:
+            pnum, y_ratio, score = _find_best_page_for_toc_item(item["title"], per_page_md, cursor, max_jump=None)
+
+        if pnum is not None and pnum not in toc_page_set:
+            if pending_group is not None:
+                grp_p, _, _ = _find_best_page_for_toc_item(pending_group["title"], per_page_md, max(body_start, cursor), max_jump=max(1, pnum - cursor))
+                result.append({
+                    "id": len(result),
+                    "level": 1,
+                    "title": pending_group["title"],
+                    "page_num": grp_p if grp_p is not None else pnum,
+                    "line_h_ratio": 0.05,
+                    "y_ratio": 0.08,
+                    "source": "printed_toc",
+                })
+                pending_group = None
+            result.append({
+                "id": len(result),
+                "level": int(item["level"]),
+                "title": item["title"],
+                "page_num": pnum,
+                "line_h_ratio": 0.05 if int(item["level"]) == 1 else 0.042,
+                "y_ratio": y_ratio,
+                "source": "printed_toc",
+            })
+            # Advance cursor past matched page so subsequent appendix/items don't collide on an overview page
+            cursor = pnum + 1
+
+    if cursor <= len(per_page_md):
+        tail_start = max(cursor, len(per_page_md) - 12)
+        for pnum in range(tail_start, len(per_page_md) + 1):
+            raw = _strip_viewer_footers_text(per_page_md[pnum - 1] or "")
+            for ln in raw.splitlines()[:2]:
+                clean_ln = re.sub(r"^#{1,3}\s*", "", ln).strip()
+                if re.match(r"^(?:역자\s*소개|저자\s*소개|전자책\s*정보|판권|감수자\s*소개|옮긴이\s*소개)", clean_ln):
+                    if not any(_norm_title_key(r["title"]) == _norm_title_key(clean_ln) for r in result):
+                        result.append({
+                            "id": len(result),
+                            "level": 1 if "소개" in clean_ln else 2,
+                            "title": clean_ln,
+                            "page_num": pnum,
+                            "line_h_ratio": 0.045,
+                            "y_ratio": 0.1,
+                            "source": "back_matter",
+                        })
+
+    if result:
+        norm_lvls = _enforce_toc_tree([r["level"] for r in result])
+        for i, (r, lv) in enumerate(zip(result, norm_lvls)):
+            r["id"] = i
+            r["level"] = lv
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Stage 3: 2-Stage Heading Hierarchy + Optional Gemini Review + kiwipiepy
 # ---------------------------------------------------------------------------
 _PART_LEVEL_RE = re.compile(
@@ -893,7 +1424,7 @@ def _collect_heading_entries(
                 continue
             md_level = len(m.group(1))
             title = re.sub(r"[*_`]+", "", m.group(2)).strip()
-            if not title or len(title) < 2:
+            if not _is_probable_heading(title):
                 continue
 
             tkey = _norm_title_key(title)
@@ -989,76 +1520,172 @@ def _extract_json_array(text: str) -> Optional[list]:
         return None
 
 
+def _build_page_start_index(per_page_md: List[str]) -> str:
+    """Compact page-start index so Gemini can verify or locate every chapter's exact PDF page number."""
+    if not per_page_md:
+        return ""
+    n = len(per_page_md)
+    max_chars = 52 if n <= 260 else (38 if n <= 480 else 26)
+    lines: List[str] = []
+    for i, page_md in enumerate(per_page_md):
+        clean = _strip_viewer_footers_text(page_md or "")
+        clean = re.sub(r"^#{1,3}\s*", "", clean, flags=re.MULTILINE)
+        clean = re.sub(r"\s+", " ", clean).strip()
+        if not clean:
+            continue
+        snippet = clean[:max_chars]
+        lines.append(f"p.{i + 1}: {snippet}")
+    return "\n".join(lines)
+
+
+def _parse_rich_toc_array(parsed: list, total_pages: int) -> Optional[List[Dict[str, Any]]]:
+    """Parse Gemini rich authoritative TOC array: [{"level": 1, "title": "...", "page": 26}, ...]."""
+    if not parsed:
+        return None
+    sample_rich = any(
+        isinstance(it, dict) and "title" in it and ("page" in it or "page_num" in it)
+        for it in parsed
+    )
+    if not sample_rich:
+        return None
+
+    out: List[Dict[str, Any]] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()
+        if not title:
+            continue
+        try:
+            lv = int(item.get("level", 1))
+        except Exception:
+            lv = 1
+        if lv <= 0:
+            continue
+        raw_p = item.get("page", item.get("page_num", 1))
+        try:
+            pnum = int(raw_p)
+        except Exception:
+            continue
+        if total_pages > 0:
+            pnum = max(1, min(total_pages, pnum))
+        out.append({
+            "id": len(out),
+            "level": max(1, min(3, lv)),
+            "title": title[:120],
+            "page_num": pnum,
+            "line_h_ratio": 0.05 if lv == 1 else (0.042 if lv == 2 else 0.036),
+            "y_ratio": 0.1,
+            "source": "gemini",
+        })
+
+    if not out:
+        return None
+    norm_lvls = _enforce_toc_tree([e["level"] for e in out])
+    for i, (e, lv) in enumerate(zip(out, norm_lvls)):
+        e["id"] = i
+        e["level"] = lv
+    return out
+
+
+def _call_gemini_generate(
+    prompt: str,
+    api_key: str,
+    model: str = "gemini-2.5-flash",
+    use_google_search: bool = True,
+    timeout: int = 90,
+) -> str:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload: Dict[str, Any] = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.1},
+    }
+    if use_google_search:
+        # Note: Do not set responseMimeType='application/json' together with google_search tool
+        payload["tools"] = [{"google_search": {}}]
+    else:
+        payload["generationConfig"]["responseMimeType"] = "application/json"
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    return "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
+
+
 def review_toc_with_gemini(
     entries: List[Dict[str, Any]],
     stage1_levels: List[int],
     api_key: str = "",
     model: str = "gemini-2.5-flash",
-) -> List[int]:
-    """Optional single-call Gemini review of ONLY the compact heading list (~2KB)."""
+    book_name: str = "",
+    printed_toc_pages: Optional[List[int]] = None,
+    printed_toc_text: str = "",
+    per_page_md: Optional[List[str]] = None,
+) -> Tuple[List[int], Optional[List[Dict[str, Any]]]]:
+    """
+    Call Gemini (with Google Search grounding enabled!) using the book title, printed TOC pages,
+    auto-matched entries, and compact per-page start index to produce a clean authoritative TOC.
+    Returns (final_levels, rich_structured_toc or None).
+    """
     key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
-    if not key or len(entries) <= 1:
-        return stage1_levels
+    if not key:
+        return stage1_levels, None
 
-    print(f"🧠 2차 목차 검토 중 (Gemini {model}, 제목 {len(entries)}개 · 1회 호출)...")
+    print(f"🧠 Gemini + Google 검색으로 목차 구조 분석 중 ({model}, 책: {book_name or '미상'})...")
+    prompt = _build_manual_toc_prompt(
+        entries,
+        stage1_levels,
+        book_name=book_name,
+        printed_toc_pages=printed_toc_pages,
+        printed_toc_text=printed_toc_text,
+        per_page_md=per_page_md,
+    )
+    total_pages = len(per_page_md) if per_page_md else max((int(e.get("page_num", 1)) for e in entries), default=1)
+
+    out_text = ""
+    for use_search in (True, False):
+        try:
+            out_text = _call_gemini_generate(prompt, key, model=model, use_google_search=use_search, timeout=90)
+            if out_text:
+                break
+        except Exception as exc:
+            label = "Google 검색 연동" if use_search else "기본 JSON"
+            print(f"⚠️ Gemini {label} 호출 실패: {exc}")
+
+    if not out_text:
+        return stage1_levels, None
+
+    parsed = _extract_json_array(out_text)
+    if not parsed:
+        print("⚠️ Gemini 응답에서 JSON 배열을 추출하지 못했습니다 → 1차 자동 결과 유지")
+        return stage1_levels, None
+
+    rich = _parse_rich_toc_array(parsed, total_pages=total_pages)
+    if rich:
+        print(f"✅ Gemini 목차 완성: 총 {len(rich)}개 정식 목차 항목 (오탈자 교정 + 페이지 매칭)")
+        return [e["level"] for e in rich], rich
+
+    # Legacy ID-based fallback
     updated = list(stage1_levels)
-    batch_size = 180
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-
-    try:
-        for start in range(0, len(entries), batch_size):
-            c_entries = entries[start : start + batch_size]
-            c_levels = updated[start : start + batch_size]
-            lines = []
-            for e, lv in zip(c_entries, c_levels):
-                lh = float(e.get("line_h_ratio", 0.0))
-                h_str = f"h={lh * 100:.1f}%" if lh > 0 else "h=?"
-                pos_str = "top" if float(e.get("y_ratio", 0.5)) < 0.25 else "mid"
-                lines.append(f'{e["id"]} | p.{e["page_num"]} | {h_str} | {pos_str} | L{lv} | {e["title"]}')
-
-            prompt = (
-                "당신은 한국어 도서 편집자입니다. 아래 제목 목록을 책의 상식·문맥·글자높이비율·페이지위치 기준으로 검토해 "
-                "상위 챕터(1) / 소제목(2) / 세부항목(3) 계층을 정리하세요.\n"
-                "예: '프랜시스 쉐퍼'(인물/대주제) -> 1, 이어지는 '밀려서 선 무대'(일화/소주제) -> 2.\n"
-                "첫 항목은 level 1, 직전보다 +2 이상 건너뛰기 금지(1->3 금지).\n"
-                '반드시 JSON 배열만 출력: [{"id": 0, "level": 1}, ...]\n\n'
-                + "\n".join(lines)
-            )
-            body = json.dumps({
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=body,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            out_text = (
-                data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-            )
-            parsed = _extract_json_array(out_text)
-            if parsed:
-                valid_ids = {e["id"] for e in c_entries}
-                for item in parsed:
-                    if isinstance(item, dict) and item.get("id") in valid_ids:
-                        try:
-                            updated[item["id"]] = max(1, min(3, int(item.get("level", updated[item["id"]]))))
-                        except Exception:
-                            pass
-
-        result = _enforce_toc_tree(updated)
-        changed = sum(1 for a, b in zip(stage1_levels, result) if a != b)
-        print(f"✅ Gemini 목차 검토 완료: {changed}개 제목 수준 조정됨")
-        return result
-    except Exception as exc:
-        print(f"⚠️ Gemini 목차 검토 실패 → 1차 시각적+규칙 결과 유지: {exc}")
-        return stage1_levels
+    valid_ids = {int(e["id"]): i for i, e in enumerate(entries)}
+    for item in parsed:
+        if isinstance(item, dict) and "id" in item and "level" in item:
+            try:
+                iid = int(item["id"])
+                lv = int(item["level"])
+                if iid in valid_ids:
+                    updated[valid_ids[iid]] = 0 if lv <= 0 else max(1, min(3, lv))
+            except Exception:
+                pass
+    result = _normalize_levels_with_drops(updated)
+    print(f"✅ Gemini ID 기반 목차 검토 완료 ({len(result)}개 항목)")
+    return result, None
 
 
 _KO_PARTICLE_START_RE = re.compile(
@@ -1069,6 +1696,162 @@ _STANDALONE_PAGENUM_RE = re.compile(r"^\s*[-·|/\[\]()\d\s]{1,10}\s*$")
 _SENTENCE_END_RE = re.compile(r'[.?!…"\'”’)\]:;]\s*$')
 _HANGUL_END_RE = re.compile(r"[가-힣]$")
 _HANGUL_START_RE = re.compile(r"^[가-힣]")
+_PURE_HANGUL_TOKEN_RE = re.compile(r"^[가-힣]+$")
+_NO_MERGE_STANDALONE = {
+    "그", "이", "저", "한", "두", "세", "네", "더", "덜", "잘", "못", "안", "다", "또", "곧", "꼭", "늘",
+    "및", "중", "내", "외", "전", "후", "온", "새", "참", "큰", "작은", "모든", "어떤", "이런", "그런",
+    "수", "것", "때", "말", "일", "곳", "바", "줄", "번", "분", "명", "개", "년", "월", "일", "쪽", "장",
+}
+
+
+def _repair_broken_korean_words(text: str, kiwi=None, pair_cache: Optional[Dict[Tuple[str, str], bool]] = None) -> str:
+    """
+    Fix justified-PDF OCR spaces injected inside Korean words (e.g. '복음 주의자들은' -> '복음주의자들은',
+    '신 학적' -> '신학적', '우 리가' -> '우리가', '마 닐라' -> '마닐라', '크리 스토퍼' -> '크리스토퍼')
+    and missing spaces after punctuation/periods.
+    """
+    if not text:
+        return text
+
+    # Polish punctuation spacing common in Korean OCR
+    text = re.sub(r"([.?!…])(?=[가-힣A-Za-z0-9\"“])", r"\1 ", text)
+    text = re.sub(r",(?=[가-힣A-Za-z])", ", ", text)
+    text = re.sub(r"([가-힣])([\"“‘][가-힣A-Za-z0-9])", r"\1 \2", text)
+    text = re.sub(r"([\"“‘])\s+", r"\1", text)
+    text = re.sub(r"\s+([\"”’])", r"\1", text)
+    text = re.sub(r"([가-힣][\"”’])(과|와|는|은|를|을|에|에서|의|로|으로|도|만|라고|다고|이라는|라는)", r"\1\2", text)
+    text = re.sub(r" {2,}", " ", text)
+
+    if kiwi is None:
+        return text
+
+    if pair_cache is None:
+        pair_cache = {}
+
+    tokens = text.split(" ")
+    if len(tokens) < 2:
+        return text
+
+    out: List[str] = [tokens[0]]
+    for nxt in tokens[1:]:
+        prev = out[-1]
+        # Strip trailing punctuation from nxt for pure Hangul check
+        m_prev = re.match(r"^([\"“‘'(]*)([가-힣]+)$", prev)
+        m_nxt = re.match(r"^([가-힣]+)([\"”’').,?!;:]*)$", nxt)
+        if m_prev and m_nxt:
+            a = m_prev.group(2)
+            b = m_nxt.group(1)
+            # Only test likely broken-word pairs (short syllable chunks or particle starts)
+            if (
+                len(a) <= 2
+                or len(b) <= 2
+                or _KO_PARTICLE_START_RE.match(b)
+            ) and not (len(a) == 1 and a in _NO_MERGE_STANDALONE and len(b) >= 2 and not _KO_PARTICLE_START_RE.match(b)):
+                key = (a, b)
+                should_join = pair_cache.get(key)
+                if should_join is None:
+                    try:
+                        joined = a + b
+                        spaced = kiwi.space(joined, reset_whitespace=True)
+                        should_join = (spaced == joined)
+                    except Exception:
+                        should_join = False
+                    pair_cache[key] = should_join
+                if should_join:
+                    out[-1] = prev + nxt
+                    continue
+        out.append(nxt)
+
+    return " ".join(out)
+
+
+def _dedupe_consecutive_pages(per_page_md: List[str]) -> List[str]:
+    """Drop accidentally double-captured overlapping pages (checks rolling window of last 4 pages)."""
+    cleaned: List[str] = []
+    recent_keys: List[str] = []
+    for page_md in per_page_md:
+        raw = _strip_viewer_footers_text(page_md or "")
+        k = _norm_title_key(re.sub(r"^#{1,3}\s*", "", raw, flags=re.MULTILINE))
+        is_dup = False
+        if len(k) >= 70:
+            for prev_k in recent_keys:
+                if k == prev_k or (len(k) <= len(prev_k) * 1.1 and _title_similarity(k[:260], prev_k) >= 0.86):
+                    is_dup = True
+                    break
+        if is_dup:
+            cleaned.append("")
+            continue
+        cleaned.append(page_md)
+        if len(k) >= 60:
+            recent_keys.append(k)
+            if len(recent_keys) > 4:
+                recent_keys.pop(0)
+    return cleaned
+
+
+def _inject_structured_headings_into_page(
+    page_md: str,
+    page_headings: List[Dict[str, Any]],
+) -> str:
+    """
+    Strip bogus OCR '#' markers on a page and inject authoritative structured TOC headings
+    at their matching lines (consuming wrapped 2nd heading lines so no fragments remain).
+    """
+    raw = _strip_viewer_footers_text(page_md or "")
+    lines = [re.sub(r"^#{1,3}\s*", "", ln).strip() for ln in raw.splitlines()]
+    lines = [ln for ln in lines if ln]
+
+    if not page_headings:
+        return "\n".join(lines)
+
+    used_line_idx = set()
+    output_lines: List[str] = []
+    unmatched_headings: List[Dict[str, Any]] = []
+    heading_at_line: Dict[int, List[Dict[str, Any]]] = {}
+
+    for h in page_headings:
+        core = _strip_toc_prefix(h["title"])
+        best_i = None
+        best_consume = 1
+        best_sim = 0.0
+        for i in range(len(lines)):
+            if i in used_line_idx:
+                continue
+            sim1 = max(_title_similarity(h["title"], lines[i]), _title_similarity(core, lines[i]))
+            # Guard: only consume lines that aren't long body paragraphs
+            if sim1 > best_sim and len(lines[i]) <= len(h["title"]) + 24:
+                best_sim = sim1
+                best_i = i
+                best_consume = 1
+            if i + 1 < len(lines) and (i + 1) not in used_line_idx:
+                combo = lines[i] + " " + lines[i + 1]
+                if len(combo) <= len(h["title"]) + 24:
+                    sim2 = max(_title_similarity(h["title"], combo), _title_similarity(core, combo))
+                    if sim2 > best_sim + 0.04:
+                        best_sim = sim2
+                        best_i = i
+                        best_consume = 2
+        if best_i is not None and best_sim >= 0.65:
+            heading_at_line.setdefault(best_i, []).append(h)
+            for k in range(best_i, best_i + best_consume):
+                used_line_idx.add(k)
+        else:
+            unmatched_headings.append(h)
+
+    # Prepend any heading whose OCR text was completely missing/garbled on this page
+    for h in unmatched_headings:
+        output_lines.append(f"{'#' * int(h['level'])} {h['title']}")
+
+    for i, ln in enumerate(lines):
+        if i in heading_at_line:
+            for h in heading_at_line[i]:
+                output_lines.append(f"{'#' * int(h['level'])} {h['title']}")
+            continue
+        if i in used_line_idx:
+            continue
+        output_lines.append(ln)
+
+    return "\n".join(output_lines)
 
 
 def _join_korean_seam(prev_text: str, next_text: str, kiwi=None) -> str:
@@ -1112,6 +1895,7 @@ def clean_korean_markdown(
     per_page_md: List[str],
     precomputed_heading_levels: Optional[List[int]] = None,
     use_kiwi: bool = True,
+    structured_toc: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     kiwi = None
     if use_kiwi:
@@ -1122,11 +1906,28 @@ def clean_korean_markdown(
         except Exception as exc:
             print(f"ℹ️ kiwipiepy 미사용 (규칙 보정): {exc}")
 
+    # 1) Deduplicate accidentally repeated screenshot pages
+    pages_work = _dedupe_consecutive_pages(per_page_md)
+
+    # 2) If authoritative structured_toc is given, strip raw OCR '#' markers and inject clean headings per page
+    headings_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    if structured_toc is not None:
+        for item in structured_toc:
+            if int(item.get("level", 1)) > 0:
+                pnum = int(item.get("page_num", 1))
+                headings_by_page.setdefault(pnum, []).append(item)
+
     blocks: List[Tuple[str, str]] = []
-    for page_md in per_page_md:
+    for p_idx, page_md in enumerate(pages_work):
         if not page_md:
             continue
-        lines = page_md.splitlines()
+        pnum = p_idx + 1
+        if structured_toc is not None:
+            page_text = _inject_structured_headings_into_page(page_md, headings_by_page.get(pnum, []))
+        else:
+            page_text = _strip_viewer_footers_text(page_md)
+
+        lines = page_text.splitlines()
         cur_para: List[str] = []
 
         def flush_para():
@@ -1155,7 +1956,7 @@ def clean_korean_markdown(
                 cur_para.append(stripped)
         flush_para()
 
-    # Join sentences split across page boundaries
+    # 3) Join sentences split across page boundaries
     merged_blocks: List[Tuple[str, str]] = []
     for kind, text in blocks:
         if (
@@ -1168,42 +1969,48 @@ def clean_korean_markdown(
         else:
             merged_blocks.append((kind, text))
 
-    # Apply unified heading levels
-    heading_line_re = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
-    h_indices = []
-    h_titles = []
-    for i, (kind, text) in enumerate(merged_blocks):
-        if kind != "struct":
-            continue
-        mh = heading_line_re.match(text.strip())
-        if mh:
-            t = re.sub(r"[*_`]+", "", mh.group(2)).strip()
-            if len(t) >= 2:
-                h_indices.append(i)
-                h_titles.append(t)
+    # 4) Legacy ID-based heading level override (only when structured_toc wasn't used)
+    if structured_toc is None:
+        heading_line_re = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+        h_indices = []
+        h_titles = []
+        for i, (kind, text) in enumerate(merged_blocks):
+            if kind != "struct":
+                continue
+            mh = heading_line_re.match(text.strip())
+            if mh:
+                t = re.sub(r"[*_`]+", "", mh.group(2)).strip()
+                if _is_probable_heading(t):
+                    h_indices.append(i)
+                    h_titles.append(t)
+                else:
+                    merged_blocks[i] = ("para", t)
 
-    if precomputed_heading_levels and len(precomputed_heading_levels) == len(h_indices):
-        # Support level == 0 (demote false-positive headings to normal paragraph text)
-        kept_levels: List[int] = []
-        kept_pos: List[int] = []
-        for idx_b, raw_lv, title in zip(h_indices, precomputed_heading_levels, h_titles):
-            if int(raw_lv) <= 0:
-                merged_blocks[idx_b] = ("para", title)
-            else:
-                kept_pos.append(idx_b)
-                kept_levels.append(int(raw_lv))
-        norm_lvls = _enforce_toc_tree(kept_levels)
-        for idx_b, lv in zip(kept_pos, norm_lvls):
-            title = h_titles[h_indices.index(idx_b)]
-            merged_blocks[idx_b] = ("struct", f"{'#' * lv} {title}")
+        if precomputed_heading_levels and len(precomputed_heading_levels) == len(h_indices):
+            kept_levels: List[int] = []
+            kept_pos: List[int] = []
+            for idx_b, raw_lv, title in zip(h_indices, precomputed_heading_levels, h_titles):
+                if int(raw_lv) <= 0:
+                    merged_blocks[idx_b] = ("para", title)
+                else:
+                    kept_pos.append(idx_b)
+                    kept_levels.append(int(raw_lv))
+            norm_lvls = _enforce_toc_tree(kept_levels)
+            for idx_b, lv in zip(kept_pos, norm_lvls):
+                title = h_titles[h_indices.index(idx_b)]
+                merged_blocks[idx_b] = ("struct", f"{'#' * lv} {title}")
 
+    # 5) Fast cached broken-word repair + final spacing polish
+    pair_cache: Dict[Tuple[str, str], bool] = {}
     final_parts: List[str] = []
     for kind, text in merged_blocks:
-        if kind == "para" and kiwi is not None:
-            try:
-                text = kiwi.space(text, reset_whitespace=False)
-            except Exception:
-                pass
+        if kind == "para":
+            text = _repair_broken_korean_words(text, kiwi=kiwi, pair_cache=pair_cache)
+            if kiwi is not None:
+                try:
+                    text = kiwi.space(text, reset_whitespace=False)
+                except Exception:
+                    pass
         final_parts.append(text)
 
     if kiwi is not None:
@@ -1427,30 +2234,57 @@ def build_epub_from_markdown(
 # ---------------------------------------------------------------------------
 # Zero-API Clipboard Round-Trip Gemini TOC Review (Shift+Alt+G)
 # ---------------------------------------------------------------------------
-def _build_manual_toc_prompt(entries: List[Dict[str, Any]], stage1_levels: List[int]) -> str:
+def _build_manual_toc_prompt(
+    entries: List[Dict[str, Any]],
+    stage1_levels: List[int],
+    book_name: str = "",
+    printed_toc_pages: Optional[List[int]] = None,
+    printed_toc_text: str = "",
+    per_page_md: Optional[List[str]] = None,
+) -> str:
     lines = []
     for e, lv in zip(entries, stage1_levels):
-        lh = float(e.get("line_h_ratio", 0.0))
-        h_str = f"h={lh * 100:.1f}%" if lh > 0 else "h=?"
-        pos_str = "top" if float(e.get("y_ratio", 0.5)) < 0.25 else "mid"
-        lines.append(f'{e["id"]} | p.{e["page_num"]} | {h_str} | {pos_str} | L{lv} | {e["title"]}')
+        lines.append(f'{e["id"]} | p.{e["page_num"]} | L{lv} | {e["title"]}')
 
-    return (
-        "당신은 한국어 도서 편집자입니다.\n"
-        "아래는 책에서 추출한 제목 후보 목록과 1차 계층(L1/L2/L3)입니다.\n"
-        "형식: ID | 페이지 | 글자높이비율 | 페이지위치 | 1차수준 | 제목\n\n"
-        "규칙:\n"
-        "1. 책의 상식·문맥·글자높이·페이지위치를 종합해 수준을 정하세요.\n"
-        "   - 1: 대제목 / 부 / 편 / 주요 인물·장 (예: '프랜시스 쉐퍼', 'IIB ...', '제1장 ...')\n"
-        "   - 2: 소제목 / 하위 절 (예: '밀려서 선 무대', '1. 그리스도께서 ...')\n"
-        "   - 3: 세부 항목 (예: '(1) ...', '1.2.3 ...')\n"
-        "   - 0: 제목이 아닌 노이즈(본문 문장, 캡션, 인용구, 쪽번호 등 잘못 잡힌 항목 제거)\n"
-        "2. 첫 번째 유효 항목은 level 1이어야 하며, 하위 수준은 직전보다 1단계 이상 건너뛰지 마세요(1->3 금지).\n"
-        "3. 모든 ID를 빠짐없이 포함하고, **설명 없이 JSON 배열만** 출력하세요.\n"
-        '예시: [{"id": 0, "level": 1}, {"id": 1, "level": 2}, {"id": 2, "level": 0}]\n\n'
-        "제목 목록:\n"
-        + "\n".join(lines)
-    )
+    parts: List[str] = [
+        "당신은 한국어 도서 편집자입니다.",
+        "아래 정보(책 제목, 인쇄된 차례 페이지 원문, 1차 자동 매칭 목차, 본문 각 페이지 첫 줄 색인)와 필요하면 웹 검색을 활용해",
+        "**오탈자 없는 정식 계층 목차(L1/L2/L3)와 정확한 본문 PDF 페이지 번호**를 완성해 주세요.\n",
+    ]
+    if book_name:
+        parts.append(f"책 제목: {book_name}")
+    if per_page_md:
+        parts.append(f"총 PDF 페이지 수: {len(per_page_md)}쪽")
+    parts.append("")
+
+    if printed_toc_pages and printed_toc_text:
+        p_label = f"p.{printed_toc_pages[0]}" if len(printed_toc_pages) == 1 else f"p.{printed_toc_pages[0]}~{printed_toc_pages[-1]}"
+        parts.append(f"[인쇄된 차례 원문 ({p_label} — OCR 오탈자가 있을 수 있으니 바로잡아 주세요)]")
+        parts.append(printed_toc_text[:4500])
+        parts.append("")
+
+    parts.append("[1차 자동 매칭 목차]")
+    parts.append("\n".join(lines) if lines else "(없음)")
+    parts.append("")
+
+    if per_page_md:
+        idx_text = _build_page_start_index(per_page_md)
+        if idx_text:
+            parts.append("[본문 페이지별 첫 줄 색인 (정확한 PDF 페이지 번호 확인용)]")
+            parts.append(idx_text)
+            parts.append("")
+
+    parts.extend([
+        "규칙:",
+        "1. level 기준: 1=대제목/부/편/머리말/서문/결론/부록/주요 장, 2=소제목/하위 장(예: 1., 2., IIA., 부록 1:), 3=세부 항목.",
+        "2. 차례 페이지 자체(p.9~10 등), 본문 문장, 각주 조각('하기 때문이다.2)' 등), 출판사 로고('IVp'), 뷰어 진행바('5%/...')는 절대 포함하지 마세요.",
+        "3. 인쇄된 차례에 있는 항목이 누락되었으면 페이지 색인에서 찾아 추가하고, OCR 오탈자('검손'→'겸손', 'IB'→'IIB', 'E'→'IIE' 등)는 정식 제목으로 교정하세요.",
+        "4. 스터디 가이드·부록처럼 본문 제목이 뒤에 다시 반복되면 해당 위치(부록 하위)인지 확인하고 본문 첫 등장 페이지와 섞이지 않게 하세요.",
+        "5. 첫 항목은 level 1이어야 하며, 1→3처럼 단계를 건너뛰지 마세요.",
+        "6. **설명 없이 아래 형식의 JSON 배열만** 출력하세요:",
+        '[{"level": 1, "title": "추천의 글", "page": 2}, {"level": 1, "title": "머리말", "page": 11}, {"level": 1, "title": "1부. 우리가 사랑하는 주님을 위하여: 케이프타운 신앙고백", "page": 25}, {"level": 2, "title": "1. 우리는 하나님이 먼저 우리를 사랑하셨기에 하나님을 사랑한다", "page": 26}]',
+    ])
+    return "\n".join(parts)
 
 
 def _save_toc_review_bundle(
@@ -1461,6 +2295,9 @@ def _save_toc_review_bundle(
     heading_entries: List[Dict[str, Any]],
     stage1_levels: List[int],
     current_levels: Optional[List[int]] = None,
+    printed_toc_pages: Optional[List[int]] = None,
+    printed_toc_text: str = "",
+    toc_source: str = "auto",
 ) -> Tuple[str, str]:
     meta_path = os.path.join(book_dir, f"{base}_toc_meta.json")
     prompt_path = os.path.join(book_dir, f"{base}_toc_prompt.txt")
@@ -1472,13 +2309,23 @@ def _save_toc_review_bundle(
         "heading_entries": heading_entries,
         "stage1_levels": stage1_levels,
         "current_levels": eff_current,
+        "printed_toc_pages": list(printed_toc_pages or []),
+        "printed_toc_text": printed_toc_text or "",
+        "toc_source": toc_source,
     }
     tmp_meta = f"{meta_path}.tmp"
     with open(tmp_meta, "w", encoding="utf-8") as f:
         json.dump(meta_payload, f, ensure_ascii=False)
     os.replace(tmp_meta, meta_path)
 
-    prompt_text = _build_manual_toc_prompt(heading_entries, eff_current)
+    prompt_text = _build_manual_toc_prompt(
+        heading_entries,
+        eff_current,
+        book_name=base,
+        printed_toc_pages=printed_toc_pages,
+        printed_toc_text=printed_toc_text,
+        per_page_md=per_page_md,
+    )
     with open(prompt_path, "w", encoding="utf-8") as f:
         f.write(prompt_text)
 
@@ -1513,48 +2360,29 @@ def _normalize_levels_with_drops(raw_levels: List[int]) -> List[int]:
     return out
 
 
-def apply_level_list(book_dir: str, new_levels: List[int]) -> Dict[str, Any]:
-    """
-    Re-build <book>.md, <book>_structured.pdf, and <book>.epub in ~1-2 seconds from
-    an ordered list of heading levels (0=remove, 1=L1, 2=L2, 3=L3) without re-running OCR.
-    Also updates `current_levels` inside <book>_toc_meta.json.
-    """
-    meta_path = _find_toc_meta_file(book_dir)
-    with open(meta_path, "r", encoding="utf-8") as f:
-        meta = json.load(f)
-
-    base = meta["book_name"]
-    split_pdf = meta["split_pdf"]
-    if not os.path.exists(split_pdf):
-        cand = os.path.join(book_dir, f"{base}_split.pdf")
-        if os.path.exists(cand):
-            split_pdf = cand
-        else:
-            raise FileNotFoundError(f"분할 PDF를 찾을 수 없습니다: {split_pdf}")
-
-    per_page_md: List[str] = meta["per_page_md"]
-    heading_entries: List[Dict[str, Any]] = meta["heading_entries"]
-    stage1_levels: List[int] = meta["stage1_levels"]
-
-    if len(new_levels) != len(heading_entries):
-        raise ValueError(f"목차 수준 개수({len(new_levels)})가 제목 개수({len(heading_entries)})와 일치하지 않습니다.")
-
-    final_levels = _normalize_levels_with_drops(new_levels)
-    dropped = sum(1 for lv in final_levels if lv == 0)
-    changed = sum(1 for a, b in zip(stage1_levels, final_levels) if a != b)
-
-    final_toc = [
-        [lv, e["title"][:120], e["page_num"]]
+def _rebuild_outputs_from_toc(
+    book_dir: str,
+    base: str,
+    split_pdf: str,
+    per_page_md: List[str],
+    heading_entries: List[Dict[str, Any]],
+    final_levels: List[int],
+    stage1_levels: List[int],
+    printed_toc_pages: Optional[List[int]] = None,
+    printed_toc_text: str = "",
+    toc_source: str = "auto",
+) -> Dict[str, str]:
+    structured_items = [
+        {"level": int(lv), "title": e["title"], "page_num": int(e["page_num"])}
         for e, lv in zip(heading_entries, final_levels)
-        if lv > 0
+        if int(lv) > 0
     ]
-
-    print(f"✨ 목차 변경사항 반영 중: 수준 변경 {changed}개, 노이즈 제거 {dropped}개")
+    final_toc = [[it["level"], it["title"][:120], it["page_num"]] for it in structured_items]
 
     clean_md = clean_korean_markdown(
         per_page_md,
-        precomputed_heading_levels=final_levels,
         use_kiwi=True,
+        structured_toc=structured_items,
     )
 
     outputs: Dict[str, str] = {}
@@ -1572,7 +2400,67 @@ def apply_level_list(book_dir: str, new_levels: List[int]) -> Dict[str, Any]:
     outputs["epub"] = epub_path
 
     _save_toc_review_bundle(
-        book_dir, base, split_pdf, per_page_md, heading_entries, stage1_levels, current_levels=final_levels
+        book_dir,
+        base,
+        split_pdf,
+        per_page_md,
+        heading_entries,
+        stage1_levels,
+        current_levels=final_levels,
+        printed_toc_pages=printed_toc_pages,
+        printed_toc_text=printed_toc_text,
+        toc_source=toc_source,
+    )
+    return outputs
+
+
+def apply_level_list(book_dir: str, new_levels: List[int], titles: Optional[List[str]] = None) -> Dict[str, Any]:
+    """
+    Re-build <book>.md, <book>_structured.pdf, and <book>.epub in ~2-5 seconds from
+    an ordered list of heading levels (0=remove, 1=L1, 2=L2, 3=L3) and optional edited titles.
+    """
+    meta_path = _find_toc_meta_file(book_dir)
+    with open(meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    base = meta["book_name"]
+    split_pdf = meta["split_pdf"]
+    if not os.path.exists(split_pdf):
+        cand = os.path.join(book_dir, f"{base}_split.pdf")
+        if os.path.exists(cand):
+            split_pdf = cand
+        else:
+            raise FileNotFoundError(f"분할 PDF를 찾을 수 없습니다: {split_pdf}")
+
+    per_page_md: List[str] = meta["per_page_md"]
+    heading_entries: List[Dict[str, Any]] = [dict(e) for e in meta["heading_entries"]]
+    stage1_levels: List[int] = meta["stage1_levels"]
+
+    if len(new_levels) != len(heading_entries):
+        raise ValueError(f"목차 수준 개수({len(new_levels)})가 제목 개수({len(heading_entries)})와 일치하지 않습니다.")
+
+    if titles is not None and len(titles) == len(heading_entries):
+        for e, t in zip(heading_entries, titles):
+            clean_t = re.sub(r"\s+", " ", str(t or "")).strip()
+            if clean_t:
+                e["title"] = clean_t[:120]
+
+    final_levels = _normalize_levels_with_drops(new_levels)
+    dropped = sum(1 for lv in final_levels if lv == 0)
+    changed = sum(1 for a, b in zip(stage1_levels, final_levels) if a != b)
+    print(f"✨ 목차 변경사항 반영 중: 수준 변경 {changed}개, 노이즈 제거 {dropped}개")
+
+    outputs = _rebuild_outputs_from_toc(
+        book_dir=book_dir,
+        base=base,
+        split_pdf=split_pdf,
+        per_page_md=per_page_md,
+        heading_entries=heading_entries,
+        final_levels=final_levels,
+        stage1_levels=stage1_levels,
+        printed_toc_pages=meta.get("printed_toc_pages") or [],
+        printed_toc_text=meta.get("printed_toc_text") or "",
+        toc_source=meta.get("toc_source") or "manual",
     )
 
     print(f"🎉 [{base}] 목차 재조립 완료!")
@@ -1581,11 +2469,61 @@ def apply_level_list(book_dir: str, new_levels: List[int]) -> Dict[str, Any]:
     return {"outputs": outputs, "levels": final_levels, "changed": changed, "dropped": dropped}
 
 
+def apply_structured_toc(
+    book_dir: str,
+    structured_items: List[Dict[str, Any]],
+    toc_source: str = "gemini",
+) -> Dict[str, Any]:
+    """Replace the book's TOC with an authoritative rich list [{level, title, page_num}] and rebuild all 3 outputs."""
+    meta_path = _find_toc_meta_file(book_dir)
+    with open(meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    base = meta["book_name"]
+    split_pdf = meta["split_pdf"]
+    if not os.path.exists(split_pdf):
+        cand = os.path.join(book_dir, f"{base}_split.pdf")
+        if os.path.exists(cand):
+            split_pdf = cand
+        else:
+            raise FileNotFoundError(f"분할 PDF를 찾을 수 없습니다: {split_pdf}")
+
+    per_page_md: List[str] = meta["per_page_md"]
+    norm_lvls = _enforce_toc_tree([int(it["level"]) for it in structured_items])
+    entries: List[Dict[str, Any]] = []
+    for i, (it, lv) in enumerate(zip(structured_items, norm_lvls)):
+        entries.append({
+            "id": i,
+            "level": lv,
+            "title": re.sub(r"\s+", " ", str(it["title"])).strip()[:120],
+            "page_num": max(1, min(len(per_page_md), int(it["page_num"]))),
+            "line_h_ratio": float(it.get("line_h_ratio", 0.05 if lv == 1 else 0.042)),
+            "y_ratio": float(it.get("y_ratio", 0.1)),
+            "source": toc_source,
+        })
+
+    outputs = _rebuild_outputs_from_toc(
+        book_dir=book_dir,
+        base=base,
+        split_pdf=split_pdf,
+        per_page_md=per_page_md,
+        heading_entries=entries,
+        final_levels=norm_lvls,
+        stage1_levels=list(norm_lvls),
+        printed_toc_pages=meta.get("printed_toc_pages") or [],
+        printed_toc_text=meta.get("printed_toc_text") or "",
+        toc_source=toc_source,
+    )
+    print(f"🎉 [{base}] 정식 목차 {len(entries)}개 반영 및 재조립 완료!")
+    return {"outputs": outputs, "entries": entries, "levels": norm_lvls}
+
+
 def apply_reviewed_toc(book_dir: str, reviewed_json_text: str) -> Dict[str, str]:
     """
-    Re-build <book>.md, <book>_structured.pdf, and <book>.epub in ~1-2 seconds using
-    the reviewed JSON array returned by Gemini (Shift+Alt+G) without re-running OCR!
-    Supports level 0 to demote/remove false-positive headings.
+    Re-build <book>.md, <book>_structured.pdf, and <book>.epub without re-running OCR.
+    Supports BOTH:
+      1. Rich authoritative TOC: [{"level": 1, "title": "...", "page": 26}, ...]
+      2. Legacy ID-based updates: [{"id": 0, "level": 1, "title": "(optional)"}, ...]
     """
     parsed = _extract_json_array(reviewed_json_text)
     if not parsed:
@@ -1595,8 +2533,15 @@ def apply_reviewed_toc(book_dir: str, reviewed_json_text: str) -> Dict[str, str]
     with open(meta_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
 
+    total_pages = len(meta.get("per_page_md") or [])
+    rich = _parse_rich_toc_array(parsed, total_pages=total_pages)
+    if rich:
+        res = apply_structured_toc(book_dir, rich, toc_source="gemini")
+        return res["outputs"]
+
     heading_entries: List[Dict[str, Any]] = meta["heading_entries"]
     updated = list(meta.get("current_levels") or meta["stage1_levels"])
+    titles = [str(e.get("title", "")) for e in heading_entries]
     valid_ids = {int(e["id"]): i for i, e in enumerate(heading_entries)}
     applied_count = 0
     for item in parsed:
@@ -1610,13 +2555,125 @@ def apply_reviewed_toc(book_dir: str, reviewed_json_text: str) -> Dict[str, str]
         if item_id in valid_ids:
             idx = valid_ids[item_id]
             updated[idx] = 0 if lv <= 0 else max(1, min(3, lv))
+            if item.get("title"):
+                titles[idx] = str(item["title"]).strip()
             applied_count += 1
 
     if applied_count == 0:
-        raise ValueError("JSON에 유효한 id/level 항목이 하나도 없습니다.")
+        raise ValueError("JSON에 유효한 목차 항목({level, title, page} 또는 {id, level})이 없습니다.")
 
-    res = apply_level_list(book_dir, updated)
+    res = apply_level_list(book_dir, updated, titles=titles)
     return res["outputs"]
+
+
+def _load_ocr_from_book_dir(book_dir: str) -> Tuple[str, str, List[str], List[Dict[str, Any]]]:
+    """Load saved per_page_md and headings_meta from chunks/*.json (preferred) or *_toc_meta.json."""
+    base = os.path.basename(os.path.normpath(book_dir))
+    split_pdf = os.path.join(book_dir, f"{base}_split.pdf")
+    chunks_dir = os.path.join(book_dir, "chunks")
+    all_md: List[str] = []
+    all_meta: List[Dict[str, Any]] = []
+
+    if os.path.isdir(chunks_dir):
+        chunk_files = sorted(fn for fn in os.listdir(chunks_dir) if fn.startswith("chunk_") and fn.endswith(".json"))
+        if chunk_files:
+            for fn in chunk_files:
+                with open(os.path.join(chunks_dir, fn), "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                start_p = int(data.get("start_page", 0))
+                all_md.extend(data.get("per_page_md", []))
+                for hm in (data.get("headings_meta") or []):
+                    entry = dict(hm)
+                    entry["page_num"] = start_p + int(entry.get("page_offset", 0)) + 1
+                    all_meta.append(entry)
+
+    if not all_md:
+        meta_path = _find_toc_meta_file(book_dir)
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        base = meta["book_name"]
+        split_pdf = meta.get("split_pdf") or os.path.join(book_dir, f"{base}_split.pdf")
+        all_md = meta.get("per_page_md") or []
+
+    if not os.path.isfile(split_pdf):
+        raise FileNotFoundError(f"분할 PDF를 찾을 수 없습니다: {split_pdf}")
+    return base, split_pdf, all_md, all_meta
+
+
+def _build_initial_toc_and_source(
+    per_page_md: List[str],
+    headings_meta: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[int], List[int], str, str]:
+    """
+    Prefer printed TOC auto-detection + monotonic body matching when available;
+    otherwise fall back to filtered visual heading detection.
+    Returns (entries, levels, printed_toc_pages, printed_toc_text, toc_source).
+    """
+    toc_pages, toc_text = _detect_printed_toc_pages(per_page_md)
+    if toc_pages and toc_text:
+        parsed_items = _parse_printed_toc_items(toc_text)
+        matched = _match_printed_toc_to_body(parsed_items, per_page_md, toc_pages)
+        if len(matched) >= 3:
+            p_label = f"p.{toc_pages[0]}" if len(toc_pages) == 1 else f"p.{toc_pages[0]}~{toc_pages[-1]}"
+            print(f"📑 인쇄된 목차 감지 성공 ({p_label}) → 본문 매칭 {len(matched)}개 항목!")
+            return matched, [e["level"] for e in matched], toc_pages, toc_text, "printed_toc"
+
+    fallback_entries = _collect_heading_entries(per_page_md, headings_meta)
+    fallback_levels = _assign_visual_heading_levels(fallback_entries)
+    for e, lv in zip(fallback_entries, fallback_levels):
+        e["level"] = lv
+        e["source"] = "visual"
+    return fallback_entries, fallback_levels, toc_pages, toc_text, "visual"
+
+
+def reprocess_book_structure(
+    book_dir: str,
+    gemini_key: str = "",
+    gemini_model: str = "gemini-2.5-flash",
+) -> Dict[str, Any]:
+    """Re-run ONLY Stage 3 (printed TOC + optional Gemini+Search + Korean repair) and Stage 4 (no OCR!)."""
+    t0 = time.time()
+    base, split_pdf, per_page_md, headings_meta = _load_ocr_from_book_dir(book_dir)
+    entries, stage1_levels, toc_pages, toc_text, toc_source = _build_initial_toc_and_source(per_page_md, headings_meta)
+
+    final_levels, rich_toc = review_toc_with_gemini(
+        entries,
+        stage1_levels,
+        api_key=gemini_key,
+        model=gemini_model,
+        book_name=base,
+        printed_toc_pages=toc_pages,
+        printed_toc_text=toc_text,
+        per_page_md=per_page_md,
+    )
+    if rich_toc:
+        entries = rich_toc
+        stage1_levels = [e["level"] for e in rich_toc]
+        final_levels = list(stage1_levels)
+        toc_source = "gemini_search"
+
+    outputs = _rebuild_outputs_from_toc(
+        book_dir=book_dir,
+        base=base,
+        split_pdf=split_pdf,
+        per_page_md=per_page_md,
+        heading_entries=entries,
+        final_levels=final_levels,
+        stage1_levels=stage1_levels,
+        printed_toc_pages=toc_pages,
+        printed_toc_text=toc_text,
+        toc_source=toc_source,
+    )
+    elapsed = round(time.time() - t0, 1)
+    print(f"🎉 [{base}] 목차/본문 재구성 완료! ({elapsed}초, 소스={toc_source}, 목차 {sum(1 for l in final_levels if l > 0)}개)")
+    return {
+        "outputs": outputs,
+        "entries": entries,
+        "levels": final_levels,
+        "printed_toc_pages": toc_pages,
+        "toc_source": toc_source,
+        "elapsed": elapsed,
+    }
 
 
 def _set_clipboard(text: str) -> bool:
@@ -1818,43 +2875,41 @@ def process_book(
         progress_cb=progress_cb,
     )
 
-    _emit("structure", 83.0, "목차 계층 분석 및 kiwipiepy 한국어 줄바꿈/띄어쓰기 보정 중...")
-    heading_entries = _collect_heading_entries(per_page_md, headings_meta)
-    stage1_levels = _assign_visual_heading_levels(heading_entries)
-    final_levels = review_toc_with_gemini(
+    _emit("structure", 83.0, "인쇄 목차 감지 · 제미나이 검색 구조화 · 한국어 띄어쓰기/단어 보정 중...")
+    heading_entries, stage1_levels, toc_pages, toc_text, toc_source = _build_initial_toc_and_source(
+        per_page_md, headings_meta
+    )
+    final_levels, rich_toc = review_toc_with_gemini(
         heading_entries,
         stage1_levels,
         api_key=gemini_key,
         model=gemini_model,
+        book_name=base,
+        printed_toc_pages=toc_pages,
+        printed_toc_text=toc_text,
+        per_page_md=per_page_md,
     )
-    if heading_entries:
-        _, prompt_path = _save_toc_review_bundle(
-            book_dir, base, split_pdf, per_page_md, heading_entries, stage1_levels, current_levels=final_levels
-        )
-        print(f"📝 제미나이 수동 목차 검토용 파일 저장됨: {prompt_path}")
-
-    final_toc = [[lv, e["title"][:120], e["page_num"]] for e, lv in zip(heading_entries, final_levels) if lv > 0]
-
-    clean_md = clean_korean_markdown(
-        per_page_md,
-        precomputed_heading_levels=final_levels,
-        use_kiwi=True,
-    )
+    if rich_toc:
+        heading_entries = rich_toc
+        stage1_levels = [e["level"] for e in rich_toc]
+        final_levels = list(stage1_levels)
+        toc_source = "gemini_search"
 
     _emit("export", 91.0, "구조화 PDF · EPUB3 · Markdown 파일 생성 중...")
-    outputs: Dict[str, str] = {}
-    md_path = os.path.join(book_dir, f"{base}.md")
-    with open(md_path, "w", encoding="utf-8") as f:
-        f.write(clean_md)
-    outputs["md"] = md_path
-
-    pdf_path = os.path.join(book_dir, f"{base}_structured.pdf")
-    build_structured_pdf(split_pdf, final_toc, pdf_path, book_title=base)
-    outputs["pdf"] = pdf_path
-
-    epub_path = os.path.join(book_dir, f"{base}.epub")
-    build_epub_from_markdown(clean_md, split_pdf, epub_path, book_title=base)
-    outputs["epub"] = epub_path
+    outputs = _rebuild_outputs_from_toc(
+        book_dir=book_dir,
+        base=base,
+        split_pdf=split_pdf,
+        per_page_md=per_page_md,
+        heading_entries=heading_entries,
+        final_levels=final_levels,
+        stage1_levels=stage1_levels,
+        printed_toc_pages=toc_pages,
+        printed_toc_text=toc_text,
+        toc_source=toc_source,
+    )
+    prompt_path = os.path.join(book_dir, f"{base}_toc_prompt.txt")
+    print(f"📝 제미나이 수동 목차 검토용 파일 저장됨: {prompt_path}")
 
     total_sec = round(time.time() - t_total, 1)
     print(f"🎉 [{base}] 전체 완료! 소요 시간: {total_sec}초")
@@ -1909,8 +2964,14 @@ def main() -> int:
     parser.add_argument("--no-resume", action="store_true", help="Ignore existing split PDF and chunk checkpoints")
     parser.add_argument("--review-toc", nargs="?", const="", default=None, help="Copy TOC prompt to clipboard for Shift+Alt+G Gemini review and rebuild PDF/EPUB/MD from clipboard JSON")
     parser.add_argument("--book-dir", default="", help="Book output directory for --apply-toc-json")
-    parser.add_argument("--apply-toc-json", default="", help="Path to JSON file containing reviewed [{id, level}] array")
+    parser.add_argument("--apply-toc-json", default="", help="Path to JSON file containing reviewed TOC array")
+    parser.add_argument("--restructure", default="", help="Re-run Stage 3+4 (printed TOC + Gemini Search + Korean cleanup) on an existing book folder without re-running OCR")
     args = parser.parse_args()
+
+    # Restructure existing OCR'd book without re-running OCR
+    if args.restructure:
+        reprocess_book_structure(args.restructure, gemini_key=args.gemini_key, gemini_model=args.gemini_model)
+        return 0
 
     # Non-interactive apply mode
     if args.apply_toc_json:
