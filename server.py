@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 import pymupdf
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -43,7 +43,7 @@ app.add_middleware(
 @app.middleware("http")
 async def add_private_network_header(request, call_next):
     if request.method == "OPTIONS" and request.headers.get("access-control-request-private-network"):
-        response = JSONResponse(content={}, status_code=204)
+        response = Response(status_code=204)
         response.headers["Access-Control-Allow-Origin"] = request.headers.get("origin") or "*"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = request.headers.get("access-control-request-headers") or "*"
