@@ -6,9 +6,42 @@ const state = {
   activeBook: null,
   draftLevels: [],
   dirty: false,
+  scanMode: localStorage.getItem('book_ocr_scan_mode') === '1',
   pollTimer: null,
   toastTimer: null,
 };
+
+const IMG_EXT_RE = /\.(jpe?g|png|webp)$/i;
+
+function applyScanMode(isScan) {
+  state.scanMode = Boolean(isScan);
+  localStorage.setItem('book_ocr_scan_mode', state.scanMode ? '1' : '0');
+  document.querySelectorAll('[data-scan-mode]').forEach((btn) => {
+    const active = (btn.getAttribute('data-scan-mode') === 'true') === state.scanMode;
+    btn.classList.toggle('active', active);
+  });
+
+  if (state.scanMode) {
+    $('sidebarDropTitle').textContent = '스캔 PDF 또는 사진 여러 장';
+    $('sidebarDropSub').textContent = '그림자 제거 · 기울기 보정 · EXIF 정렬 ON';
+    $('heroDropBadge').textContent = 'SCAN';
+    $('heroDropTitle').textContent = 'Google Drive 스캔 PDF 또는 책 사진을 끌어다 놓으세요';
+    $('heroDropSub').textContent = 'JPG · PNG · WEBP 여러 장을 한 번에 올리면 1권의 PDF · EPUB · MD로 묶어줍니다';
+  } else {
+    $('sidebarDropTitle').textContent = 'PDF 끌어놓기 또는 선택';
+    $('sidebarDropSub').textContent = '크롬 캡처 *_image.pdf · 여러 권 가능';
+    $('heroDropBadge').textContent = 'PDF';
+    $('heroDropTitle').textContent = '여기에 *_image.pdf 파일을 끌어다 놓으세요';
+    $('heroDropSub').innerHTML = '또는 클릭해서 파일 선택 · 크롬 확장에서 <em>[로컬 Studio로 보내기]</em>로 바로 전송 가능';
+  }
+}
+
+document.querySelectorAll('[data-scan-mode]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    applyScanMode(btn.getAttribute('data-scan-mode') === 'true');
+  });
+});
+applyScanMode(state.scanMode);
 
 function fmtBytes(bytes) {
   if (!bytes || bytes <= 0) return '—';
@@ -348,23 +381,69 @@ function renderTocList(entries, levels) {
 
 // Upload handling
 async function uploadFiles(fileList) {
-  const files = Array.from(fileList || []).filter((f) => f.name.toLowerCase().endsWith('.pdf'));
-  if (files.length === 0) {
-    showToast('PDF 파일만 업로드할 수 있습니다.');
+  const all = Array.from(fileList || []);
+  const pdfFiles = all.filter((f) => f.name.toLowerCase().endsWith('.pdf'));
+  const imgFiles = all.filter((f) => IMG_EXT_RE.test(f.name));
+
+  if (pdfFiles.length === 0 && imgFiles.length === 0) {
+    showToast('PDF 또는 이미지(.jpg, .png, .webp) 파일을 선택해 주세요.');
     return;
   }
 
   let lastName = null;
-  for (const file of files) {
+
+  // Bundle image files into ONE book upload with scan_mode=true
+  if (imgFiles.length > 0) {
+    if (!state.scanMode) {
+      applyScanMode(true);
+      showToast('사진이 감지되어 종이책 스캔 모드로 자동 전환했습니다.');
+    }
+    const sortedImgs = [...imgFiles].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    const rawStem = sortedImgs[0].name.replace(/\.[^.]+$/, '');
+    const defaultTitle = rawStem.replace(/[_\-\s]*\d+$/, '').trim() || rawStem || '스캔한_책';
+    let bookTitle = defaultTitle;
+    let shouldUploadImgs = true;
+    if (sortedImgs.length > 1) {
+      const entered = prompt(`사진 ${sortedImgs.length}장을 1권으로 묶어 변환합니다.\n책 제목을 입력하세요:`, defaultTitle);
+      if (entered === null) {
+        if (pdfFiles.length === 0) return;
+        shouldUploadImgs = false;
+      } else {
+        bookTitle = entered.trim() || defaultTitle;
+      }
+    }
+
+    if (shouldUploadImgs) {
+      const fd = new FormData();
+      sortedImgs.forEach((img) => fd.append('files', img));
+      fd.append('book_title', bookTitle);
+      fd.append('scan_mode', 'true');
+      fd.append('split_mode', $('optSplitMode').value || 'auto');
+      fd.append('workers', $('optWorkers').value || '8');
+      fd.append('chunk_pages', $('optChunkPages').value || '20');
+      try {
+        const res = await api('/api/upload', { method: 'POST', body: fd });
+        lastName = res.book_name;
+        showToast(`"${res.book_name}" (${sortedImgs.length}장) 스캔 보정 변환 시작!`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+  }
+
+  // Upload each PDF as an individual book
+  for (const file of pdfFiles) {
     const fd = new FormData();
     fd.append('file', file);
+    fd.append('scan_mode', state.scanMode ? 'true' : 'false');
     fd.append('split_mode', $('optSplitMode').value || 'auto');
     fd.append('workers', $('optWorkers').value || '8');
     fd.append('chunk_pages', $('optChunkPages').value || '20');
     try {
       const res = await api('/api/upload', { method: 'POST', body: fd });
       lastName = res.book_name;
-      showToast(`"${res.book_name}" 병렬 변환 시작!`);
+      const modeLabel = state.scanMode ? '스캔 보정 ' : '';
+      showToast(`"${res.book_name}" ${modeLabel}병렬 변환 시작!`);
     } catch (err) {
       showToast(err.message);
     }
@@ -414,6 +493,7 @@ $('resumeBtn').addEventListener('click', async () => {
         split_mode: $('optSplitMode').value || 'auto',
         workers: parseInt($('optWorkers').value, 10) || 8,
         chunk_pages: parseInt($('optChunkPages').value, 10) || 20,
+        scan_mode: state.scanMode,
       }),
     });
     showToast('이어서 변환을 시작했습니다!');

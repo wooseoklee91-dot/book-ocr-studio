@@ -30,12 +30,18 @@
         </button>
       </div>
 
+      <!-- Scan Mode Switcher -->
+      <div class="mode-switch" role="group" aria-label="입력 모드 선택">
+        <button type="button" class="mode-pill active" data-scan-mode="false">화면 캡처</button>
+        <button type="button" class="mode-pill" data-scan-mode="true">종이책 스캔</button>
+      </div>
+
       <!-- Dropzone Card -->
       <div id="sidebarDrop" class="drop-card">
-        <input id="fileInput" type="file" accept=".pdf,application/pdf" multiple hidden />
+        <input id="fileInput" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp" multiple hidden />
         <div class="drop-icon">↑</div>
-        <div class="drop-title">PDF 끌어놓기 또는 선택</div>
-        <div class="drop-sub">크롬 캡처 `*_image.pdf` 여러 권 가능</div>
+        <div id="sidebarDropTitle" class="drop-title">PDF 끌어놓기 또는 선택</div>
+        <div id="sidebarDropSub" class="drop-sub">크롬 캡처 *_image.pdf · 여러 권 가능</div>
       </div>
 
       <details class="quick-opts">
@@ -88,12 +94,19 @@
             양면 자르기 → 병렬 OCR → 목차 스트럭처링 → PDF · EPUB · MD를 한 번에 처리합니다.
           </p>
 
+          <div class="hero-mode-wrap">
+            <div class="mode-switch mode-switch-hero" role="group" aria-label="입력 모드 선택">
+              <button type="button" class="mode-pill active" data-scan-mode="false">화면 캡처 (e-book)</button>
+              <button type="button" class="mode-pill" data-scan-mode="true">종이책 스캔 (Drive · 사진)</button>
+            </div>
+          </div>
+
           <div id="heroDrop" class="hero-drop">
             <div class="hero-drop-inner">
-              <span class="hero-drop-badge">PDF</span>
+              <span id="heroDropBadge" class="hero-drop-badge">PDF</span>
               <div>
-                <strong>여기에 `*_image.pdf` 파일을 끌어다 놓으세요</strong>
-                <p>또는 클릭해서 파일 선택 · 크롬 확장에서 <em>[로컬 Studio로 보내기]</em>로 바로 전송 가능</p>
+                <strong id="heroDropTitle">여기에 *_image.pdf 파일을 끌어다 놓으세요</strong>
+                <p id="heroDropSub">또는 클릭해서 파일 선택 · 크롬 확장에서 <em>[로컬 Studio로 보내기]</em>로 바로 전송 가능</p>
               </div>
             </div>
           </div>

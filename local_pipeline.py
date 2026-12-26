@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pymupdf
-from PIL import Image
+from PIL import Image, ImageOps
 from tqdm import tqdm
 
 # Reconfigure stdout/stderr to UTF-8 on Windows consoles
@@ -254,24 +254,196 @@ def split_spread_pdf_parallel(
 
 
 # ---------------------------------------------------------------------------
+# Physical Book / Camera Scan Helpers (Google Drive Scans & Phone Photos)
+# ---------------------------------------------------------------------------
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def _natural_sort_key(path: str) -> List[Any]:
+    name = os.path.basename(path)
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
+
+
+def _estimate_skew_angle(binary_inv: np.ndarray) -> float:
+    import cv2
+
+    h, w = binary_inv.shape
+    kernel_w = max(15, min(41, w // 45))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_w, 3))
+    dilated = cv2.dilate(binary_inv, kernel, iterations=1)
+    contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    angles: List[float] = []
+    min_w = max(40.0, w * 0.04)
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < 250:
+            continue
+        (_, _), (rw, rh), ang = cv2.minAreaRect(cnt)
+        if rw <= 0 or rh <= 0:
+            continue
+        long_side = max(rw, rh)
+        short_side = min(rw, rh)
+        if long_side < min_w or short_side < 6 or (long_side / short_side) < 2.2:
+            continue
+        if rw < rh:
+            skew = ang - 90.0
+        else:
+            skew = ang
+        while skew > 45.0:
+            skew -= 90.0
+        while skew < -45.0:
+            skew += 90.0
+        angles.append(float(skew))
+
+    if len(angles) >= 3:
+        return float(np.median(angles))
+
+    pts = cv2.findNonZero(binary_inv)
+    if pts is None or len(pts) < 100:
+        return 0.0
+    (_, _), (rw, rh), ang = cv2.minAreaRect(pts)
+    skew = (ang - 90.0) if rw < rh else ang
+    while skew > 45.0:
+        skew -= 90.0
+    while skew < -45.0:
+        skew += 90.0
+    return float(skew)
+
+
+def _enhance_camera_scan(bgr: np.ndarray) -> np.ndarray:
+    """
+    Preprocess physical book / Google Drive camera scans before OCR:
+      1. LAB illumination & shadow normalization (fast downscaled background division) + CLAHE
+      2. Gentle text-line auto-deskew (rotates only for 0.5° <= |angle| <= 7.0°, white border fill)
+      3. Mild unsharp mask for crisper Korean Hangul strokes
+    """
+    import cv2
+
+    h, w = bgr.shape[:2]
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+
+    # Estimate illumination background on an 8x downscaled L channel (fast & ignores thin strokes)
+    ds_w = max(32, w // 8)
+    ds_h = max(32, h // 8)
+    l_small = cv2.resize(l_ch, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+    # Morphological close removes dark text strokes so only paper lighting / shadow remains
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    bg_small = cv2.morphologyEx(l_small, cv2.MORPH_CLOSE, close_k)
+    bg_small = cv2.GaussianBlur(bg_small, (0, 0), sigmaX=7.0)
+    bg_full = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    norm_l = np.clip((l_ch.astype(np.float32) / np.maximum(bg_full.astype(np.float32), 20.0)) * 244.0, 0, 255).astype(np.uint8)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    norm_l = clahe.apply(norm_l)
+
+    # Gently neutralize yellow/warm camera paper cast while preserving ink contrast
+    a_norm = np.clip(128.0 + (a_ch.astype(np.float32) - 128.0) * 0.35, 0, 255).astype(np.uint8)
+    b_norm = np.clip(128.0 + (b_ch.astype(np.float32) - 128.0) * 0.35, 0, 255).astype(np.uint8)
+    enhanced = cv2.cvtColor(cv2.merge([norm_l, a_norm, b_norm]), cv2.COLOR_LAB2BGR)
+
+    # Gentle auto-deskew using text-line contours
+    _, bin_inv = cv2.threshold(norm_l, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    angle = _estimate_skew_angle(bin_inv)
+    if 0.5 <= abs(angle) <= 7.0:
+        center = (w * 0.5, h * 0.5)
+        rot = cv2.getRotationMatrix2D(center, angle, 1.0)
+        enhanced = cv2.warpAffine(
+            enhanced,
+            rot,
+            (w, h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+
+    # Mild unsharp mask
+    blur = cv2.GaussianBlur(enhanced, (0, 0), sigmaX=1.0)
+    sharpened = cv2.addWeighted(enhanced, 1.32, blur, -0.32, 0)
+    return np.ascontiguousarray(sharpened)
+
+
+def images_to_pdf(
+    image_paths: List[str],
+    out_pdf_path: str,
+    max_side: int = 2400,
+    jpeg_quality: int = 90,
+) -> str:
+    """Bundle multiple phone camera photos (EXIF-corrected, natural-sorted) into a single PDF."""
+    sorted_paths = sorted(
+        [p for p in image_paths if os.path.isfile(p)],
+        key=_natural_sort_key,
+    )
+    if not sorted_paths:
+        raise ValueError("PDF로 묶을 이미지 파일이 없습니다.")
+
+    out_dir = os.path.dirname(os.path.abspath(out_pdf_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    doc = pymupdf.open()
+    try:
+        for img_path in sorted_paths:
+            with Image.open(img_path) as raw_img:
+                img = ImageOps.exif_transpose(raw_img)
+                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                    bg = Image.new("RGB", img.size, (255, 255, 255))
+                    rgba = img.convert("RGBA")
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    img = bg
+                elif img.mode != "RGB":
+                    img = img.convert("RGB")
+
+                iw, ih = img.size
+                longest = max(iw, ih)
+                if longest > max_side:
+                    scale = max_side / float(longest)
+                    img = img.resize(
+                        (max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))),
+                        Image.Resampling.LANCZOS,
+                    )
+                    iw, ih = img.size
+
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+                jpg_bytes = buf.getvalue()
+
+            w_pt = iw * 72.0 / 200.0
+            h_pt = ih * 72.0 / 200.0
+            page = doc.new_page(width=w_pt, height=h_pt)
+            page.insert_image(pymupdf.Rect(0, 0, w_pt, h_pt), stream=jpg_bytes)
+
+        doc.save(out_pdf_path, garbage=3, deflate=True)
+    finally:
+        doc.close()
+        pymupdf.TOOLS.store_shrink(100)
+        gc.collect()
+
+    return out_pdf_path
+
+
+# ---------------------------------------------------------------------------
 # Stage 2: Multi-Process RapidOCR Korean (OpenVINO / ONNX)
 # ---------------------------------------------------------------------------
 _WORKER_OCR_ENGINE = None
 _WORKER_BACKEND = None
 
 
-def _build_rapidocr_engine(backend: str, threads_per_worker: int = 2):
+def _build_rapidocr_engine(backend: str, threads_per_worker: int = 2, scan_mode: bool = False):
     from rapidocr import EngineType, LangRec, ModelType, OCRVersion, RapidOCR
 
     engine_type = EngineType.OPENVINO if backend == "openvino" else EngineType.ONNXRUNTIME
     params: Dict[str, Any] = {
-        "Global.use_cls": False,         # Skip 180° orientation check on upright books
+        # Keep use_cls=False: RapidOCR's CJK cls model frequently mis-flips bold Korean headings 180°.
+        # Camera photo orientation is handled reliably via EXIF transpose in images_to_pdf().
+        "Global.use_cls": False,
         "Global.log_level": "error",
         "Global.text_score": 0.40,
         "Det.engine_type": engine_type,
         "Det.ocr_version": OCRVersion.PPOCRV5,
         "Det.model_type": ModelType.MOBILE,
-        "Det.limit_side_len": 960,
+        "Det.limit_side_len": 1280 if scan_mode else 960,
         "Det.limit_type": "max",
         "Rec.engine_type": engine_type,
         "Rec.ocr_version": OCRVersion.PPOCRV5,
@@ -291,7 +463,7 @@ def _build_rapidocr_engine(backend: str, threads_per_worker: int = 2):
     return RapidOCR(params=params)
 
 
-def _init_ocr_worker(backend: str, threads_per_worker: int) -> None:
+def _init_ocr_worker(backend: str, threads_per_worker: int, scan_mode: bool = False) -> None:
     global _WORKER_OCR_ENGINE, _WORKER_BACKEND
     # Pin BLAS/OpenMP threads per worker so N workers never thrash 18 logical CPUs
     t_str = str(max(1, threads_per_worker))
@@ -300,10 +472,10 @@ def _init_ocr_worker(backend: str, threads_per_worker: int) -> None:
     os.environ["MKL_NUM_THREADS"] = t_str
     os.environ["NUMEXPR_NUM_THREADS"] = t_str
     _WORKER_BACKEND = backend
-    _WORKER_OCR_ENGINE = _build_rapidocr_engine(backend, threads_per_worker)
+    _WORKER_OCR_ENGINE = _build_rapidocr_engine(backend, threads_per_worker, scan_mode=scan_mode)
 
 
-def _select_and_prewarm_backend(requested_backend: str = "auto") -> str:
+def _select_and_prewarm_backend(requested_backend: str = "auto", scan_mode: bool = False) -> str:
     """
     Pre-warm RapidOCR model weights ONCE in the main process before spawning workers
     so parallel workers never race on model downloads.
@@ -314,12 +486,13 @@ def _select_and_prewarm_backend(requested_backend: str = "auto") -> str:
 
     for cand in candidates:
         try:
-            print(f"🔧 OCR 엔진 초기화 및 모델 확인 중 ({cand.upper()} · PP-OCRv5 Korean)...")
-            eng = _build_rapidocr_engine(cand, threads_per_worker=2)
+            mode_label = " · SCAN" if scan_mode else ""
+            print(f"🔧 OCR 엔진 초기화 및 모델 확인 중 ({cand.upper()} · PP-OCRv5 Korean{mode_label})...")
+            eng = _build_rapidocr_engine(cand, threads_per_worker=2, scan_mode=scan_mode)
             _ = eng(dummy)
             del eng
             gc.collect()
-            print(f"✅ OCR 엔진 준비 완료: {cand.upper()} (PP-OCRv5 Korean Mobile)")
+            print(f"✅ OCR 엔진 준비 완료: {cand.upper()} (PP-OCRv5 Korean Mobile{mode_label})")
             return cand
         except Exception as exc:
             last_err = exc
@@ -451,9 +624,9 @@ def _rapidocr_output_to_markdown(
     return "\n\n".join(blocks).strip(), headings_meta
 
 
-def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str]) -> Tuple[int, int, int, float]:
+def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[int, int, int, float]:
     """Top-level worker: OCR one page chunk and save its atomic JSON checkpoint."""
-    split_pdf_path, chunk_idx, start_p, end_p, render_dpi, cp_path = args
+    split_pdf_path, chunk_idx, start_p, end_p, render_dpi, cp_path, scan_mode = args
     global _WORKER_OCR_ENGINE
 
     t0 = time.time()
@@ -471,10 +644,13 @@ def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str]) -> Tuple[int, i
             rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
             bgr = np.ascontiguousarray(rgb[:, :, ::-1])
             h_px = pix.height
-            del pix
+            del pix, rgb
+
+            if scan_mode:
+                bgr = _enhance_camera_scan(bgr)
 
             out = _WORKER_OCR_ENGINE(bgr)
-            del bgr, rgb
+            del bgr
 
             page_md, page_h_meta = _rapidocr_output_to_markdown(out, h_px)
             per_page_md.append(page_md)
@@ -508,6 +684,7 @@ def run_rapidocr_parallel(
     backend: str = "auto",
     render_dpi: int = 160,
     resume: bool = True,
+    scan_mode: bool = False,
     progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
     chunk_pages = max(1, int(chunk_pages))
@@ -555,30 +732,31 @@ def run_rapidocr_parallel(
                 "done": already_done_pages,
                 "total": total_pages,
                 "speed": 0.0,
-                "message": "OCR 모델 준비 중 (PP-OCRv5 Korean)...",
+                "message": "OCR 모델 준비 중 (PP-OCRv5 Korean" + (" · 스캔 보정" if scan_mode else "") + ")...",
             })
-        chosen_backend = _select_and_prewarm_backend(backend)
+        chosen_backend = _select_and_prewarm_backend(backend, scan_mode=scan_mode)
         cpu_count = os.cpu_count() or 4
         eff_workers = max(1, min(workers, len(missing), cpu_count))
         threads_per_worker = max(1, min(2, cpu_count // eff_workers))
 
+        mode_tag = " | 스캔 보정=ON" if scan_mode else ""
         print(
             f"2/4 병렬 RapidOCR 시작: {num_chunks - len(missing)}/{num_chunks} 완료, "
             f"{len(missing)}개 청크 남음 | 워커={eff_workers}개 (워커당 스레드={threads_per_worker}) | "
-            f"백엔드={chosen_backend.upper()}"
+            f"백엔드={chosen_backend.upper()}{mode_tag}"
         )
 
         t_start = time.time()
         pages_done_now = 0
         tasks = [
-            (split_pdf_path, idx, s, e, render_dpi, chunk_path(idx))
+            (split_pdf_path, idx, s, e, render_dpi, chunk_path(idx), scan_mode)
             for idx, s, e in missing
         ]
 
         total_missing_pages = sum(e - s for _, s, e in missing)
         with tqdm(total=total_missing_pages, desc=f"2/4 병렬 OCR ({chosen_backend.upper()})", unit="쪽") as pbar:
             if eff_workers == 1:
-                _init_ocr_worker(chosen_backend, threads_per_worker)
+                _init_ocr_worker(chosen_backend, threads_per_worker, scan_mode)
                 for t in tasks:
                     _, s, e, _ = _ocr_chunk_worker(t)
                     cnt = e - s
@@ -595,13 +773,13 @@ def run_rapidocr_parallel(
                             "done": cum,
                             "total": total_pages,
                             "speed": round(spd, 2),
-                            "message": f"병렬 OCR 중 ({chosen_backend.upper()} · {eff_workers}워커) — {cum}/{total_pages}쪽 ({spd:.2f}쪽/초)",
+                            "message": f"병렬 OCR 중 ({chosen_backend.upper()} · {eff_workers}워커{' · 스캔 보정' if scan_mode else ''}) — {cum}/{total_pages}쪽 ({spd:.2f}쪽/초)",
                         })
             else:
                 with ProcessPoolExecutor(
                     max_workers=eff_workers,
                     initializer=_init_ocr_worker,
-                    initargs=(chosen_backend, threads_per_worker),
+                    initargs=(chosen_backend, threads_per_worker, scan_mode),
                 ) as pool:
                     futs = [pool.submit(_ocr_chunk_worker, t) for t in tasks]
                     for fut in as_completed(futs):
@@ -620,7 +798,7 @@ def run_rapidocr_parallel(
                                 "done": cum,
                                 "total": total_pages,
                                 "speed": round(spd, 2),
-                                "message": f"병렬 OCR 중 ({chosen_backend.upper()} · {eff_workers}워커) — {cum}/{total_pages}쪽 ({spd:.2f}쪽/초)",
+                                "message": f"병렬 OCR 중 ({chosen_backend.upper()} · {eff_workers}워커{' · 스캔 보정' if scan_mode else ''}) — {cum}/{total_pages}쪽 ({spd:.2f}쪽/초)",
                             })
 
         total_elapsed = max(0.01, time.time() - t_start)
@@ -1586,9 +1764,11 @@ def process_book(
     gemini_key: str = "",
     gemini_model: str = "gemini-2.5-flash",
     render_dpi: int = 160,
+    scan_mode: bool = False,
     book_name: Optional[str] = None,
     progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, str]:
+    effective_dpi = max(render_dpi, 200) if scan_mode else render_dpi
     if book_name:
         base = book_name.strip()
     else:
@@ -1601,7 +1781,8 @@ def process_book(
 
     book_dir = os.path.join(output_dir, base)
     os.makedirs(book_dir, exist_ok=True)
-    print(f"\n================ [{base}] 변환 시작 ================")
+    mode_desc = " [종이책 스캔 보정 ON]" if scan_mode else ""
+    print(f"\n================ [{base}] 변환 시작{mode_desc} ================")
     t_total = time.time()
 
     def _emit(stage: str, pct: float, msg: str, **extra: Any) -> None:
@@ -1620,7 +1801,7 @@ def process_book(
             split_pdf,
             split_mode=split_mode,
             skip_blank=skip_blank,
-            render_dpi=render_dpi,
+            render_dpi=effective_dpi,
             workers=workers,
             progress_cb=progress_cb,
         )
@@ -1631,8 +1812,9 @@ def process_book(
         chunk_pages=chunk_pages,
         workers=workers,
         backend=backend,
-        render_dpi=render_dpi,
+        render_dpi=effective_dpi,
         resume=resume,
+        scan_mode=scan_mode,
         progress_cb=progress_cb,
     )
 
@@ -1721,6 +1903,7 @@ def main() -> int:
     parser.add_argument("--backend", choices=["auto", "openvino", "onnx"], default="auto", help="OCR inference backend")
     parser.add_argument("--split-mode", choices=["auto", "always", "never"], default="auto", help="2-page spread split mode")
     parser.add_argument("--render-dpi", type=int, default=160, help="Render DPI for split & OCR")
+    parser.add_argument("--scan-mode", action="store_true", help="Enable physical book / Google Drive camera scan enhancement (shadow removal, deskew, orientation check, >=200 DPI)")
     parser.add_argument("--gemini-key", default=os.environ.get("GEMINI_API_KEY", ""), help="Optional Gemini API key for 1-call TOC review")
     parser.add_argument("--gemini-model", default=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"), help="Gemini model for TOC review")
     parser.add_argument("--no-resume", action="store_true", help="Ignore existing split PDF and chunk checkpoints")
@@ -1744,7 +1927,39 @@ def main() -> int:
     if args.review_toc is not None:
         return interactive_toc_review(args.review_toc or None, args.output_dir)
 
-    pdf_paths = [p for p in args.pdfs if os.path.isfile(p)]
+    raw_inputs = [p for p in args.pdfs if os.path.exists(p)]
+    pdf_paths: List[str] = []
+    image_inputs: List[str] = []
+    temp_pdfs: List[str] = []
+
+    for inp in raw_inputs:
+        if os.path.isdir(inp):
+            folder_imgs = [
+                os.path.join(inp, fn)
+                for fn in os.listdir(inp)
+                if os.path.splitext(fn)[1].lower() in IMAGE_EXTS
+            ]
+            if folder_imgs:
+                folder_name = os.path.basename(os.path.normpath(inp)) or "scan_book"
+                out_pdf = os.path.join(args.output_dir, folder_name, "input.pdf")
+                images_to_pdf(folder_imgs, out_pdf)
+                pdf_paths.append(out_pdf)
+                temp_pdfs.append(out_pdf)
+        elif os.path.isfile(inp):
+            ext = os.path.splitext(inp)[1].lower()
+            if ext == ".pdf":
+                pdf_paths.append(inp)
+            elif ext in IMAGE_EXTS:
+                image_inputs.append(inp)
+
+    if image_inputs:
+        first_stem = os.path.splitext(os.path.basename(sorted(image_inputs, key=_natural_sort_key)[0]))[0]
+        clean_stem = re.sub(r"[_\-\s]*\d+$", "", first_stem).strip() or first_stem or "scan_book"
+        out_pdf = os.path.join(args.output_dir, clean_stem, "input.pdf")
+        images_to_pdf(image_inputs, out_pdf)
+        pdf_paths.append(out_pdf)
+        temp_pdfs.append(out_pdf)
+
     if not pdf_paths:
         print("📂 변환할 PDF 파일을 선택해 주세요...")
         pdf_paths = _pick_pdfs_with_dialog()
@@ -1752,9 +1967,10 @@ def main() -> int:
         print("선택된 PDF 파일이 없습니다. 종료합니다.")
         return 0
 
+    eff_scan_mode = bool(args.scan_mode or image_inputs)
     print(
         f"💻 로컬 병렬 OCR 시작 | CPU 논리코어={cpu_count}, 워커={args.workers}, "
-        f"백엔드={args.backend.upper()}, 저장폴더={args.output_dir}"
+        f"백엔드={args.backend.upper()}, 스캔모드={'ON' if eff_scan_mode else 'OFF'}, 저장폴더={args.output_dir}"
     )
 
     last_book_dir = None
@@ -1770,6 +1986,7 @@ def main() -> int:
             gemini_key=args.gemini_key,
             gemini_model=args.gemini_model,
             render_dpi=args.render_dpi,
+            scan_mode=eff_scan_mode,
         )
         if out:
             last_book_dir = os.path.dirname(next(iter(out.values())))

@@ -161,6 +161,7 @@ def _start_book_job(
     workers: int = 8,
     chunk_pages: int = 20,
     backend: str = "auto",
+    scan_mode: bool = False,
 ) -> None:
     def _runner() -> None:
         def _cb(ev: Dict[str, Any]) -> None:
@@ -182,6 +183,7 @@ def _start_book_job(
                 resume=True,
                 gemini_key=os.environ.get("GEMINI_API_KEY", ""),
                 gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+                scan_mode=scan_mode,
                 book_name=book_name,
                 progress_cb=_cb,
             )
@@ -224,6 +226,7 @@ class ResumePayload(BaseModel):
     workers: int = 8
     chunk_pages: int = 20
     backend: str = "auto"
+    scan_mode: bool = False
 
 
 @app.get("/api/health")
@@ -253,26 +256,82 @@ def api_list_books() -> Dict[str, Any]:
 
 @app.post("/api/upload")
 async def api_upload(
-    file: UploadFile = File(...),
+    file: Optional[UploadFile] = File(None),
+    files: Optional[List[UploadFile]] = File(None),
     split_mode: str = Form("auto"),
     workers: int = Form(0),
     chunk_pages: int = Form(20),
     backend: str = Form("auto"),
+    scan_mode: bool = Form(False),
+    book_title: str = Form(""),
 ) -> Dict[str, Any]:
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="PDF 파일만 업로드할 수 있습니다.")
+    uploads: List[UploadFile] = []
+    if file is not None and file.filename:
+        uploads.append(file)
+    for uf in (files or []):
+        if uf is not None and uf.filename:
+            uploads.append(uf)
 
-    book_name = _sanitize_book_name(file.filename)
-    bdir = _book_dir(book_name)
+    if not uploads:
+        raise HTTPException(status_code=400, detail="PDF 또는 이미지 파일을 선택해 주세요.")
 
-    with _JOBS_LOCK:
-        if (_JOBS.get(book_name) or {}).get("running"):
-            raise HTTPException(status_code=409, detail="이미 변환 중인 책입니다.")
+    exts = [os.path.splitext(uf.filename or "")[1].lower() for uf in uploads]
+    all_pdf = all(e == ".pdf" for e in exts)
+    all_img = all(e in lp.IMAGE_EXTS for e in exts)
 
-    os.makedirs(bdir, exist_ok=True)
-    input_pdf = os.path.join(bdir, "input.pdf")
-    with open(input_pdf, "wb") as out_f:
-        shutil.copyfileobj(file.file, out_f)
+    if not all_pdf and not all_img:
+        raise HTTPException(
+            status_code=400,
+            detail="PDF 파일 1개 또는 이미지 파일(.jpg/.jpeg/.png/.webp) 묶음만 업로드할 수 있습니다.",
+        )
+
+    if all_pdf:
+        if len(uploads) > 1:
+            raise HTTPException(status_code=400, detail="PDF는 책 한 권씩 업로드해 주세요.")
+        raw_title = book_title.strip() or (uploads[0].filename or "book.pdf")
+        book_name = _sanitize_book_name(raw_title)
+        bdir = _book_dir(book_name)
+
+        with _JOBS_LOCK:
+            if (_JOBS.get(book_name) or {}).get("running"):
+                raise HTTPException(status_code=409, detail="이미 변환 중인 책입니다.")
+
+        os.makedirs(bdir, exist_ok=True)
+        input_pdf = os.path.join(bdir, "input.pdf")
+        with open(input_pdf, "wb") as out_f:
+            shutil.copyfileobj(uploads[0].file, out_f)
+        eff_scan_mode = bool(scan_mode)
+    else:
+        first_name = sorted([uf.filename or "scan.jpg" for uf in uploads], key=lp._natural_sort_key)[0]
+        first_stem = os.path.splitext(os.path.basename(first_name))[0]
+        default_stem = re.sub(r"[_\-\s]*\d+$", "", first_stem).strip() or first_stem
+        raw_title = book_title.strip() or default_stem or f"scan_{int(time.time())}"
+        book_name = _sanitize_book_name(raw_title)
+        bdir = _book_dir(book_name)
+
+        with _JOBS_LOCK:
+            if (_JOBS.get(book_name) or {}).get("running"):
+                raise HTTPException(status_code=409, detail="이미 변환 중인 책입니다.")
+
+        os.makedirs(bdir, exist_ok=True)
+        tmp_img_dir = os.path.join(bdir, "_upload_imgs")
+        os.makedirs(tmp_img_dir, exist_ok=True)
+        saved_imgs: List[str] = []
+        input_pdf = os.path.join(bdir, "input.pdf")
+        try:
+            for idx, uf in enumerate(uploads):
+                safe_fn = re.sub(r'[\\/:*?"<>|]+', "_", os.path.basename(uf.filename or f"page_{idx + 1}.jpg"))
+                dst = os.path.join(tmp_img_dir, safe_fn)
+                if os.path.exists(dst):
+                    stem, ext = os.path.splitext(safe_fn)
+                    dst = os.path.join(tmp_img_dir, f"{stem}_{idx + 1}{ext}")
+                with open(dst, "wb") as out_f:
+                    shutil.copyfileobj(uf.file, out_f)
+                saved_imgs.append(dst)
+            lp.images_to_pdf(saved_imgs, input_pdf)
+        finally:
+            shutil.rmtree(tmp_img_dir, ignore_errors=True)
+        eff_scan_mode = bool(scan_mode or True)
 
     cpu_count = os.cpu_count() or 4
     eff_workers = workers if workers > 0 else min(8, max(2, cpu_count // 2))
@@ -283,8 +342,9 @@ async def api_upload(
         workers=eff_workers,
         chunk_pages=max(5, int(chunk_pages or 20)),
         backend=backend,
+        scan_mode=eff_scan_mode,
     )
-    return {"ok": True, "book_name": book_name}
+    return {"ok": True, "book_name": book_name, "scan_mode": eff_scan_mode, "page_inputs": len(uploads)}
 
 
 @app.get("/api/books/{book_name}")
@@ -408,6 +468,7 @@ def api_resume_book(book_name: str, payload: ResumePayload) -> Dict[str, Any]:
         workers=eff_workers,
         chunk_pages=max(5, int(payload.chunk_pages or 20)),
         backend=payload.backend,
+        scan_mode=payload.scan_mode,
     )
     return {"ok": True, "book_name": name}
 
