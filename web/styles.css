@@ -213,13 +213,64 @@ html, body {
   cursor: pointer;
   user-select: none;
 }
-.opts-grid {
+.opts-stack {
   margin-top: 10px;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
-.opts-grid .opt:first-child { grid-column: span 2; }
+.preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.preset-card {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  border-radius: 9px;
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-family: inherit;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+.preset-card:hover {
+  border-color: var(--accent);
+}
+.preset-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 1px 4px rgba(201, 100, 66, 0.14);
+}
+.preset-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.preset-head strong {
+  font-size: 12px;
+  font-weight: 700;
+}
+.preset-spec {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.preset-card.active .preset-spec {
+  color: var(--accent);
+}
+.preset-desc {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
+}
 .opt {
   display: flex;
   flex-direction: column;

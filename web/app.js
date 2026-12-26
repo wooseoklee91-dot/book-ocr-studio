@@ -8,6 +8,8 @@ const state = {
   draftTitles: [],
   dirty: false,
   scanMode: localStorage.getItem('book_ocr_scan_mode') === '1',
+  cpuThreads: 18,
+  perfPreset: localStorage.getItem('book_ocr_perf_preset') || 'balanced',
   pollTimer: null,
   toastTimer: null,
 };
@@ -84,13 +86,53 @@ $('themeToggle').addEventListener('click', () => {
   applyTheme(cur === 'dark' ? 'light' : 'dark');
 });
 
+function getPerfConfig(preset = state.perfPreset) {
+  const t = Math.max(4, Number(state.cpuThreads) || 18);
+  if (preset === 'quiet') {
+    return { workers: Math.max(2, Math.min(4, Math.floor(t * 0.25))), chunk_pages: 15 };
+  }
+  if (preset === 'turbo') {
+    return { workers: Math.max(4, Math.min(12, Math.floor(t * 0.67))), chunk_pages: 25 };
+  }
+  return { workers: Math.max(2, Math.min(8, Math.floor(t * 0.45))), chunk_pages: 20 };
+}
+
+function refreshPresetSpecs() {
+  ['quiet', 'balanced', 'turbo'].forEach((key) => {
+    const el = document.querySelector(`[data-spec="${key}"]`);
+    if (!el) return;
+    const cfg = getPerfConfig(key);
+    el.textContent = `${cfg.workers}W · ${cfg.chunk_pages}쪽`;
+  });
+}
+
+function applyPerfPreset(preset) {
+  const valid = ['quiet', 'balanced', 'turbo'].includes(preset) ? preset : 'balanced';
+  state.perfPreset = valid;
+  localStorage.setItem('book_ocr_perf_preset', valid);
+  document.querySelectorAll('#perfPresets .preset-card').forEach((btn) => {
+    const active = btn.getAttribute('data-preset') === valid;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  });
+  refreshPresetSpecs();
+}
+
+document.querySelectorAll('#perfPresets .preset-card').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    applyPerfPreset(btn.getAttribute('data-preset'));
+  });
+});
+applyPerfPreset(state.perfPreset);
+
 // Hardware info
 async function loadHealth() {
   try {
     const h = await api('/api/health');
     const devs = (h.openvino_devices || []).join('/');
+    state.cpuThreads = Number(h.cpu_threads) || 18;
     $('hwPill').textContent = `${h.cpu_threads}T · ${devs || 'CPU'} · ${h.git_commit}`;
-    $('optWorkers').value = h.default_workers || 8;
+    refreshPresetSpecs();
   } catch (_) {
     $('hwPill').textContent = '서버 오프라인';
   }
@@ -436,13 +478,14 @@ async function uploadFiles(fileList) {
     }
 
     if (shouldUploadImgs) {
+      const perf = getPerfConfig();
       const fd = new FormData();
       sortedImgs.forEach((img) => fd.append('files', img));
       fd.append('book_title', bookTitle);
       fd.append('scan_mode', 'true');
       fd.append('split_mode', $('optSplitMode').value || 'auto');
-      fd.append('workers', $('optWorkers').value || '8');
-      fd.append('chunk_pages', $('optChunkPages').value || '20');
+      fd.append('workers', String(perf.workers));
+      fd.append('chunk_pages', String(perf.chunk_pages));
       try {
         const res = await api('/api/upload', { method: 'POST', body: fd });
         lastName = res.book_name;
@@ -454,13 +497,14 @@ async function uploadFiles(fileList) {
   }
 
   // Upload each PDF as an individual book
+  const perf = getPerfConfig();
   for (const file of pdfFiles) {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('scan_mode', state.scanMode ? 'true' : 'false');
     fd.append('split_mode', $('optSplitMode').value || 'auto');
-    fd.append('workers', $('optWorkers').value || '8');
-    fd.append('chunk_pages', $('optChunkPages').value || '20');
+    fd.append('workers', String(perf.workers));
+    fd.append('chunk_pages', String(perf.chunk_pages));
     try {
       const res = await api('/api/upload', { method: 'POST', body: fd });
       lastName = res.book_name;
@@ -507,14 +551,15 @@ $('openFolderBtn').addEventListener('click', async () => {
 
 $('resumeBtn').addEventListener('click', async () => {
   if (!state.activeBookName) return;
+  const perf = getPerfConfig();
   try {
     await api(`/api/books/${encodeURIComponent(state.activeBookName)}/resume`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         split_mode: $('optSplitMode').value || 'auto',
-        workers: parseInt($('optWorkers').value, 10) || 8,
-        chunk_pages: parseInt($('optChunkPages').value, 10) || 20,
+        workers: perf.workers,
+        chunk_pages: perf.chunk_pages,
         scan_mode: state.scanMode,
       }),
     });
