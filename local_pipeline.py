@@ -1520,21 +1520,44 @@ def _extract_json_array(text: str) -> Optional[list]:
         return None
 
 
+_SUBHEADING_INDEX_RE = re.compile(
+    r"^\s*(?:제\s*\d+\s*[부편권장절]|Part\s+[IVX\d]+|Chapter\s+\d+|(?:I{1,3}|IV|V|VI{0,3})[A-F]\b|부록\s*\d|\d{1,2}\.\s*\S|[A-G]\.\s+\S)",
+    re.IGNORECASE,
+)
+
+
 def _build_page_start_index(per_page_md: List[str]) -> str:
-    """Compact page-start index so Gemini can verify or locate every chapter's exact PDF page number."""
+    """
+    Compact page index with opening snippet + detected mid-page subheadings so Gemini (Shift+Alt+G)
+    can map L1, L2, AND L3 subheadings to exact PDF page numbers.
+    """
     if not per_page_md:
         return ""
     n = len(per_page_md)
-    max_chars = 52 if n <= 260 else (38 if n <= 480 else 26)
+    max_chars = 42 if n <= 300 else (34 if n <= 500 else 24)
     lines: List[str] = []
     for i, page_md in enumerate(per_page_md):
-        clean = _strip_viewer_footers_text(page_md or "")
-        clean = re.sub(r"^#{1,3}\s*", "", clean, flags=re.MULTILINE)
-        clean = re.sub(r"\s+", " ", clean).strip()
-        if not clean:
+        clean_raw = _strip_viewer_footers_text(page_md or "")
+        raw_lines = [re.sub(r"^#{1,3}\s*", "", ln).strip() for ln in clean_raw.splitlines()]
+        raw_lines = [ln for ln in raw_lines if ln]
+        if not raw_lines:
             continue
-        snippet = clean[:max_chars]
-        lines.append(f"p.{i + 1}: {snippet}")
+        flat = re.sub(r"\s+", " ", " ".join(raw_lines)).strip()
+        snippet = flat[:max_chars]
+
+        # Collect short mid-page subheading candidates (L2/L3 clues)
+        subs: List[str] = []
+        for ln in raw_lines[1:]:
+            if len(ln) <= 55 and _SUBHEADING_INDEX_RE.match(ln) and _is_probable_heading(ln):
+                if _norm_title_key(ln)[:10] not in _norm_title_key(snippet):
+                    subs.append(ln[:36])
+            if len(subs) >= 2:
+                break
+
+        entry = f"p.{i + 1}: {snippet}"
+        if subs:
+            entry += " | 소제목: " + " / ".join(subs)
+        lines.append(entry)
     return "\n".join(lines)
 
 
@@ -2185,21 +2208,25 @@ def build_epub_from_markdown(
         body_html = md_lib.markdown(sec, extensions=["tables", "fenced_code"])
         chap_file = f"chap_{i + 1:03d}.xhtml"
 
-        sub_links = []
+        sub_groups = []  # [(h2_link, [h3_link, ...]), ...] or [h3_link, ...]
         sub_counter = 0
 
         def _inject_sub_id(match):
             nonlocal sub_counter
-            tag = match.group(1)
+            tag = match.group(1).lower()
             attrs = match.group(2) or ""
             inner_html = match.group(3)
             sub_counter += 1
             anchor_id = f"sub_{sub_counter}"
             plain_sub = html.unescape(re.sub(r"<[^>]+>", "", inner_html)).strip()
             if plain_sub:
-                sub_links.append(
-                    epub.Link(f"{chap_file}#{anchor_id}", plain_sub[:120], f"chap_{i + 1}_{anchor_id}")
-                )
+                lnk = epub.Link(f"{chap_file}#{anchor_id}", plain_sub[:120], f"chap_{i + 1}_{anchor_id}")
+                if tag == "h2":
+                    sub_groups.append([lnk, []])
+                elif tag == "h3" and sub_groups and isinstance(sub_groups[-1], list):
+                    sub_groups[-1][1].append(lnk)
+                else:
+                    sub_groups.append(lnk)
             return f'<{tag} id="{anchor_id}"{attrs}>{inner_html}</{tag}>'
 
         body_html = re.sub(
@@ -2208,6 +2235,14 @@ def build_epub_from_markdown(
             body_html,
             flags=re.IGNORECASE | re.DOTALL,
         )
+
+        sub_links = []
+        for grp in sub_groups:
+            if isinstance(grp, list):
+                h2_lnk, h3_list = grp
+                sub_links.append((h2_lnk, h3_list) if h3_list else h2_lnk)
+            else:
+                sub_links.append(grp)
 
         chap = epub.EpubHtml(title=chap_title, file_name=chap_file, lang=lang)
         chap.content = (
@@ -2246,20 +2281,62 @@ def _build_manual_toc_prompt(
     for e, lv in zip(entries, stage1_levels):
         lines.append(f'{e["id"]} | p.{e["page_num"]} | L{lv} | {e["title"]}')
 
+    cover_hint = ""
+    if per_page_md:
+        raw_p1 = _strip_viewer_footers_text(per_page_md[0] or "")
+        raw_p1 = re.sub(r"^#{1,3}\s*", "", raw_p1, flags=re.MULTILINE)
+        cover_hint = re.sub(r"\s+", " ", raw_p1).strip()[:200]
+
     parts: List[str] = [
-        "당신은 한국어 도서 편집자입니다.",
-        "아래 정보(책 제목, 인쇄된 차례 페이지 원문, 1차 자동 매칭 목차, 본문 각 페이지 첫 줄 색인)와 필요하면 웹 검색을 활용해",
-        "**오탈자 없는 정식 계층 목차(L1/L2/L3)와 정확한 본문 PDF 페이지 번호**를 완성해 주세요.\n",
+        "당신은 한국어 출판·도서 편집 전문가입니다.",
+        "API 없이 당신의 **Google 웹 검색 + 깊은 추론**으로 아래 책의 **완벽한 정식 계층 목차(L1/L2/L3)와 정확한 본문 PDF 페이지 번호**를 완성해 주세요.\n",
+        "■ 대상 도서 정보",
     ]
     if book_name:
-        parts.append(f"책 제목: {book_name}")
+        parts.append(f"- 책 제목: {book_name}")
+    if cover_hint:
+        parts.append(f"- 표지/출판 정보 (1쪽 OCR): {cover_hint}")
     if per_page_md:
-        parts.append(f"총 PDF 페이지 수: {len(per_page_md)}쪽")
+        parts.append(f"- 총 PDF 페이지 수: {len(per_page_md)}쪽 (※ 인쇄 쪽수가 아니라 반드시 아래 색인의 PDF `p.숫자`를 사용!)")
     parts.append("")
+
+    parts.extend([
+        "■ 반드시 순서대로 수행할 작업",
+        "[1단계: Google 웹 검색 필수]",
+        f'- "{book_name or "이 책"}" + 표지/출판사 정보로 Google(교보문고·알라딘·YES24·출판사 도서 정보)을 검색해 **정식 한국어판 목차(부·장·절·소제목·부록)**를 먼저 확인하세요.',
+        "- 검색으로 출판사 공식 목차를 확인하면 OCR 오탈자와 띄어쓰기, 누락된 장/절, 상위·하위 계층 구조를 정확히 알 수 있습니다.",
+        "",
+        "[2단계: 인쇄 차례 + 본문 페이지/소제목 색인 대조 및 추론]",
+        "- 아래 [인쇄된 차례 원문]과 [1차 자동 매칭 목차], [본문 페이지별 첫 줄 · 소제목 색인]을 공식 목차와 하나씩 대조하세요.",
+        "- 각 항목의 `page`는 반드시 아래 색인에 적힌 **PDF 페이지 번호(`p.숫자`)**를 쓰세요.",
+        "- OCR 노이즈로 제목이 일부 깨졌거나 색인 첫 줄에 안 보이더라도 앞뒤 장·절의 흐름과 소제목 단서를 추론해 정확한 시작 페이지를 추정하세요.",
+        "- 부록·스터디 가이드처럼 앞의 본문 제목이 뒤에 다시 반복되면 **부록 하위(L2/L3)**로 분리해 본문 첫 등장 페이지와 절대 섞이지 않게 하세요.",
+        "- 소제목(`1. ...`, `A. ...` 등)이 색인에서 확인되는 경우, **L3 세부 목차**로 적극적으로 포함해 3단계 계층을 완성하세요.",
+        "",
+        "[3단계: 오탈자 완전 교정 & 노이즈 제거]",
+        "- 출판사 공식 목차와 한국어 맞춤법을 기준으로 OCR 오탈자·띄어쓰기를 완벽하게 고치세요.",
+        "  (예: '케이플타운선약'→'케이프타운 서약', '검손'→'겸손', 'IB'→'IIB', 'E'→'IIE', '선교를사랑한다'→'선교를 사랑한다')",
+        "- 차례 페이지 자체(p.9~10 등), 본문 문장, 각주 조각('하기 때문이다.2)' 등), 출판사 로고('IVp'), 뷰어 진행바('5%/...'), URL은 절대 포함하지 마세요.",
+        "",
+        "[4단계: 출력 형식 (매우 중요)]",
+        "- 첫 번째 항목은 반드시 `level: 1`이어야 하며, `1 -> 3`처럼 단계를 건너뛰지 마세요.",
+        "- `level`: `1` = 대제목/부/편/머리말/서문/결론/부록, `2` = 장/주요 절(예: `1.`, `IIA.`, `부록 1:`), `3` = 세부 소제목.",
+        "- **앞뒤 설명 없이 아래 형식의 ` ```json ` 코드 블록 하나만** 출력하세요:",
+        "```json",
+        '[',
+        '  {"level": 1, "title": "추천의 글", "page": 2},',
+        '  {"level": 1, "title": "머리말", "page": 11},',
+        '  {"level": 1, "title": "1부. 우리가 사랑하는 주님을 위하여: 케이프타운 신앙고백", "page": 25},',
+        '  {"level": 2, "title": "1. 우리는 하나님이 먼저 우리를 사랑하셨기에 하나님을 사랑한다", "page": 26},',
+        '  {"level": 3, "title": "A. 세부 소제목 (색인에서 확인되는 경우)", "page": 26}',
+        ']',
+        "```",
+        "",
+    ])
 
     if printed_toc_pages and printed_toc_text:
         p_label = f"p.{printed_toc_pages[0]}" if len(printed_toc_pages) == 1 else f"p.{printed_toc_pages[0]}~{printed_toc_pages[-1]}"
-        parts.append(f"[인쇄된 차례 원문 ({p_label} — OCR 오탈자가 있을 수 있으니 바로잡아 주세요)]")
+        parts.append(f"[인쇄된 차례 원문 ({p_label} — OCR 오탈자 교정 대상)]")
         parts.append(printed_toc_text[:4500])
         parts.append("")
 
@@ -2270,20 +2347,10 @@ def _build_manual_toc_prompt(
     if per_page_md:
         idx_text = _build_page_start_index(per_page_md)
         if idx_text:
-            parts.append("[본문 페이지별 첫 줄 색인 (정확한 PDF 페이지 번호 확인용)]")
+            parts.append("[본문 페이지별 첫 줄 · 소제목 색인 (정확한 PDF page 번호 매칭용)]")
             parts.append(idx_text)
             parts.append("")
 
-    parts.extend([
-        "규칙:",
-        "1. level 기준: 1=대제목/부/편/머리말/서문/결론/부록/주요 장, 2=소제목/하위 장(예: 1., 2., IIA., 부록 1:), 3=세부 항목.",
-        "2. 차례 페이지 자체(p.9~10 등), 본문 문장, 각주 조각('하기 때문이다.2)' 등), 출판사 로고('IVp'), 뷰어 진행바('5%/...')는 절대 포함하지 마세요.",
-        "3. 인쇄된 차례에 있는 항목이 누락되었으면 페이지 색인에서 찾아 추가하고, OCR 오탈자('검손'→'겸손', 'IB'→'IIB', 'E'→'IIE' 등)는 정식 제목으로 교정하세요.",
-        "4. 스터디 가이드·부록처럼 본문 제목이 뒤에 다시 반복되면 해당 위치(부록 하위)인지 확인하고 본문 첫 등장 페이지와 섞이지 않게 하세요.",
-        "5. 첫 항목은 level 1이어야 하며, 1→3처럼 단계를 건너뛰지 마세요.",
-        "6. **설명 없이 아래 형식의 JSON 배열만** 출력하세요:",
-        '[{"level": 1, "title": "추천의 글", "page": 2}, {"level": 1, "title": "머리말", "page": 11}, {"level": 1, "title": "1부. 우리가 사랑하는 주님을 위하여: 케이프타운 신앙고백", "page": 25}, {"level": 2, "title": "1. 우리는 하나님이 먼저 우리를 사랑하셨기에 하나님을 사랑한다", "page": 26}]',
-    ])
     return "\n".join(parts)
 
 

@@ -622,7 +622,7 @@ $('aiTocBtn').addEventListener('click', async () => {
     state.draftTitles = (updated.heading_entries || []).map((e) => e.title || '');
     state.dirty = false;
     renderWorkspace();
-    showToast('인쇄 목차 + AI 검색 재구성 및 PDF · EPUB · MD 재생성 완료!');
+    showToast('인쇄 목차 자동 재분석 및 PDF · EPUB · MD 재생성 완료!');
   } catch (err) {
     showToast(err.message, 4000);
   } finally {
@@ -649,52 +649,6 @@ $('saveTocBtn').addEventListener('click', async () => {
   } catch (err) {
     showToast(err.message, 3600);
     $('saveTocBtn').disabled = false;
-  }
-});
-
-async function loadGeminiSettings() {
-  try {
-    const s = await api('/api/settings');
-    const btn = $('geminiSettingsBtn');
-    const pill = $('geminiKeyStatus');
-    $('geminiModelSelect').value = s.gemini_model || 'gemini-2.5-flash';
-    if (s.has_gemini_key) {
-      btn.textContent = '✓ Gemini 연결됨';
-      btn.classList.add('connected');
-      pill.textContent = `연결됨 (${s.gemini_key_masked})`;
-      pill.classList.add('ok');
-    } else {
-      btn.textContent = '⚙ Gemini';
-      btn.classList.remove('connected');
-      pill.textContent = '미설정 (인쇄 목차 자동 감지 + Shift+Alt+G 사용 중)';
-      pill.classList.remove('ok');
-    }
-  } catch (_) {}
-}
-
-$('geminiSettingsBtn').addEventListener('click', async () => {
-  await loadGeminiSettings();
-  $('geminiApiKeyInput').value = '';
-  $('geminiModal').classList.remove('hidden');
-});
-$('closeGeminiBtn').addEventListener('click', () => $('geminiModal').classList.add('hidden'));
-$('geminiModalBackdrop').addEventListener('click', () => $('geminiModal').classList.add('hidden'));
-$('saveGeminiBtn').addEventListener('click', async () => {
-  const key = $('geminiApiKeyInput').value.trim();
-  const model = $('geminiModelSelect').value;
-  const payload = { gemini_model: model };
-  if (key) payload.gemini_api_key = key;
-  try {
-    await api('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    await loadGeminiSettings();
-    $('geminiModal').classList.add('hidden');
-    showToast('Gemini 설정이 저장되었습니다! [✨ AI 목차 재구성]을 눌러 보세요.');
-  } catch (err) {
-    showToast(err.message);
   }
 });
 
@@ -730,7 +684,7 @@ $('gitPullBtn').addEventListener('click', async () => {
 });
 
 (async function init() {
-  await Promise.all([loadHealth(), loadBooks(), loadGeminiSettings()]);
+  await Promise.all([loadHealth(), loadBooks()]);
   const params = new URLSearchParams(location.search);
   const requested = params.get('book');
   if (requested) {
