@@ -20,14 +20,19 @@ Colab GPU 제한 없이 **내 PC(Intel Core Ultra / 멀티코어 CPU + OpenVINO)
    - `*.epub` — 비율 유지 SVG 표지 + 중첩 목차 + 다크모드/폰/태블릿/E-ink 반응형 CSS
    - `*.md` — ChatGPT · Gemini · Claude · NotebookLM · Notion · Obsidian용 정리 본문
 
-## 실행 방법
+## 실행 및 새 PC 설치 방법
 
+- **원클릭 설치 (권장)**: [Fourons Hub 설치 가이드](https://fourons-hub.pages.dev/book-ocr-guide.html)에서 **`BookOCR-Studio-Installer.zip`**을 받아 `BookOCR-Studio-설치.bat`을 더블클릭하거나 PowerShell에 아래 한 줄을 실행하세요.
+  ```powershell
+  irm https://raw.githubusercontent.com/wooseoklee91-dot/book-ocr-studio/main/setup_windows.ps1 | iex
+  ```
 - **바탕화면 `Book OCR Studio` 아이콘 더블클릭** (브라우저가 자동으로 열립니다!)
-- 새 PC에서 설치할 때:
+- **수동 설치**:
   ```powershell
   git clone https://github.com/wooseoklee91-dot/book-ocr-studio.git
   cd book-ocr-studio
   python -m venv .venv
-  .venv\Scripts\python.exe -m pip install rapidocr openvino onnxruntime pymupdf pillow numpy kiwipiepy ebooklib markdown tqdm fastapi uvicorn python-multipart
+  .venv\Scripts\python.exe -m pip install -r requirements.txt
+  .venv\Scripts\python.exe -B install_autostart.py
   .venv\Scripts\pythonw.exe launch_studio.pyw
   ```

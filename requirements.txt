@@ -1,0 +1,14 @@
+rapidocr>=3.0.0
+openvino
+onnxruntime
+opencv-python-headless
+pymupdf
+pillow
+numpy
+kiwipiepy
+ebooklib
+markdown
+tqdm
+fastapi
+uvicorn
+python-multipart

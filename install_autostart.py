@@ -1,8 +1,8 @@
 """
-Registers Book OCR Studio for seamless one-click launching from Fourons Hub and Chrome extension:
+Registers Book OCR Studio for seamless one-click launching from Fourons Hub and Chrome/Edge extension:
   1. Windows Startup shortcut (silent hidden server on login, no admin needed)
   2. HKCU bookocr:// URL protocol handler (no admin needed)
-  3. Refreshes Desktop shortcut icon if present
+  3. Always creates or refreshes Desktop shortcut (Book OCR Studio.lnk)
 """
 
 import os
@@ -25,6 +25,23 @@ ICON_PATH = os.path.join(SCRIPT_DIR, "web", "app.ico")
 
 def _ps_quote(val: str) -> str:
     return "'" + val.replace("'", "''") + "'"
+
+
+def _get_desktop_dir() -> str:
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=5,
+        )
+        desk = (res.stdout or "").strip()
+        if desk and os.path.isdir(desk):
+            return desk
+    except Exception:
+        pass
+    return os.path.join(os.path.expanduser("~"), "Desktop")
 
 
 def _create_shortcut(lnk_path: str, target: str, args: str, work_dir: str, icon: str, desc: str) -> None:
@@ -78,21 +95,17 @@ def install() -> None:
     register_protocol()
     print(r"OK protocol registered: HKCU\Software\Classes\bookocr")
 
-    desktop_candidates = [
-        os.path.join(os.path.expanduser("~"), "OneDrive", "바탕 화면", "Book OCR Studio.lnk"),
-        os.path.join(os.path.expanduser("~"), "Desktop", "Book OCR Studio.lnk"),
-    ]
-    for desk_lnk in desktop_candidates:
-        if os.path.isfile(desk_lnk):
-            _create_shortcut(
-                lnk_path=desk_lnk,
-                target=PYTHONW,
-                args=f'"{LAUNCHER}"',
-                work_dir=SCRIPT_DIR,
-                icon=ICON_PATH,
-                desc="Book OCR Studio",
-            )
-            print(f"OK refreshed desktop shortcut: {desk_lnk}")
+    desktop_dir = _get_desktop_dir()
+    desk_lnk = os.path.join(desktop_dir, "Book OCR Studio.lnk")
+    _create_shortcut(
+        lnk_path=desk_lnk,
+        target=PYTHONW,
+        args=f'"{LAUNCHER}"',
+        work_dir=SCRIPT_DIR,
+        icon=ICON_PATH,
+        desc="Book OCR Studio",
+    )
+    print(f"OK desktop shortcut: {desk_lnk}")
 
 
 if __name__ == "__main__":
