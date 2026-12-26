@@ -1,0 +1,522 @@
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  books: [],
+  activeBookName: null,
+  activeBook: null,
+  draftLevels: [],
+  dirty: false,
+  pollTimer: null,
+  toastTimer: null,
+};
+
+function fmtBytes(bytes) {
+  if (!bytes || bytes <= 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function showToast(msg, duration = 2600) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => el.classList.add('hidden'), duration);
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, options);
+  if (!res.ok) {
+    let errText = `요청 실패 (${res.status})`;
+    try {
+      const j = await res.json();
+      if (j && j.detail) errText = j.detail;
+    } catch (_) {}
+    throw new Error(errText);
+  }
+  return res.json();
+}
+
+// Theme
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  localStorage.setItem('book_ocr_theme', theme);
+  $('themeIcon').textContent = theme === 'dark' ? '☀' : '◐';
+}
+applyTheme(localStorage.getItem('book_ocr_theme') || 'light');
+$('themeToggle').addEventListener('click', () => {
+  const cur = document.documentElement.getAttribute('data-theme') || 'light';
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
+});
+
+// Hardware info
+async function loadHealth() {
+  try {
+    const h = await api('/api/health');
+    const devs = (h.openvino_devices || []).join('/');
+    $('hwPill').textContent = `${h.cpu_threads}T · ${devs || 'CPU'} · ${h.git_commit}`;
+    $('optWorkers').value = h.default_workers || 8;
+  } catch (_) {
+    $('hwPill').textContent = '서버 오프라인';
+  }
+}
+
+// Library list
+async function loadBooks() {
+  try {
+    const data = await api('/api/books');
+    state.books = data.books || [];
+    $('bookCountBadge').textContent = String(state.books.length);
+    renderBookList();
+  } catch (_) {}
+}
+
+function statusLabel(status) {
+  if (status === 'running') return '변환 중';
+  if (status === 'done') return '완료';
+  if (status === 'error') return '오류';
+  if (status === 'partial') return '중단됨';
+  return '대기';
+}
+
+function renderBookList() {
+  const list = $('bookList');
+  list.innerHTML = '';
+
+  if (state.books.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'muted';
+    empty.style.padding = '12px 6px';
+    empty.textContent = '아직 변환된 책이 없습니다.';
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const b of state.books) {
+    const item = document.createElement('div');
+    item.className = `book-item${b.name === state.activeBookName ? ' active' : ''}`;
+    item.addEventListener('click', () => selectBook(b.name));
+
+    let thumbEl;
+    if (b.has_cover) {
+      thumbEl = document.createElement('img');
+      thumbEl.className = 'book-item-thumb';
+      thumbEl.src = `/api/books/${encodeURIComponent(b.name)}/cover?t=${Math.floor(b.updated_at || 0)}`;
+      thumbEl.alt = b.name;
+    } else {
+      thumbEl = document.createElement('div');
+      thumbEl.className = 'book-item-thumb';
+      thumbEl.textContent = 'PDF';
+    }
+
+    const info = document.createElement('div');
+    info.className = 'book-item-info';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'book-item-name';
+    nameEl.textContent = b.name;
+
+    const meta = document.createElement('div');
+    meta.className = 'book-item-meta';
+    const dot = document.createElement('span');
+    dot.className = `dot-status ${b.status}`;
+    const metaTxt = document.createElement('span');
+    const pagesPart = b.page_count > 0 ? `${b.page_count}쪽 · ` : '';
+    metaTxt.textContent = `${pagesPart}${statusLabel(b.status)}`;
+    meta.appendChild(dot);
+    meta.appendChild(metaTxt);
+
+    info.appendChild(nameEl);
+    info.appendChild(meta);
+
+    const del = document.createElement('button');
+    del.className = 'book-del-btn';
+    del.title = '삭제';
+    del.textContent = '✕';
+    del.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      if (!confirm(`"${b.name}" 폴더와 결과 파일을 삭제할까요?`)) return;
+      try {
+        await api(`/api/books/${encodeURIComponent(b.name)}`, { method: 'DELETE' });
+        if (state.activeBookName === b.name) {
+          state.activeBookName = null;
+          state.activeBook = null;
+          renderWorkspace();
+        }
+        await loadBooks();
+        showToast('삭제되었습니다.');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    item.appendChild(thumbEl);
+    item.appendChild(info);
+    item.appendChild(del);
+    list.appendChild(item);
+  }
+}
+
+async function selectBook(bookName, resetDraft = true) {
+  state.activeBookName = bookName;
+  const u = new URL(location.href);
+  u.searchParams.set('book', bookName);
+  history.replaceState(null, '', u.toString());
+  renderBookList();
+
+  try {
+    const detail = await api(`/api/books/${encodeURIComponent(bookName)}`);
+    state.activeBook = detail;
+    if (resetDraft || !state.dirty) {
+      state.draftLevels = [...(detail.current_levels || detail.stage1_levels || [])];
+      state.dirty = false;
+    }
+    renderWorkspace();
+    schedulePolling();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function schedulePolling() {
+  clearTimeout(state.pollTimer);
+  const b = state.activeBook;
+  if (b && b.status === 'running') {
+    state.pollTimer = setTimeout(async () => {
+      await loadBooks();
+      if (state.activeBookName) {
+        await selectBook(state.activeBookName, false);
+      }
+    }, 650);
+  }
+}
+
+function updateStepper(book) {
+  const steps = ['split', 'ocr', 'structure', 'export'];
+  const stage = (book.job && book.job.stage) || (book.status === 'done' ? 'done' : 'idle');
+  let activeIdx = -1;
+  if (stage === 'split') activeIdx = 0;
+  else if (stage === 'ocr') activeIdx = 1;
+  else if (stage === 'structure') activeIdx = 2;
+  else if (stage === 'export') activeIdx = 3;
+  else if (stage === 'done' || book.status === 'done') activeIdx = 4;
+
+  steps.forEach((key, idx) => {
+    const el = document.querySelector(`.step[data-step="${key}"]`);
+    if (!el) return;
+    el.classList.remove('active', 'done');
+    if (idx < activeIdx) el.classList.add('done');
+    else if (idx === activeIdx) el.classList.add('active');
+  });
+}
+
+function renderWorkspace() {
+  const b = state.activeBook;
+  if (!b) {
+    $('emptyView').classList.remove('hidden');
+    $('bookView').classList.add('hidden');
+    return;
+  }
+
+  $('emptyView').classList.add('hidden');
+  $('bookView').classList.remove('hidden');
+
+  $('bookTitle').textContent = b.name;
+  $('bookDirText').textContent = b.book_dir || '';
+  $('bookPagesMeta').textContent = b.page_count > 0 ? `단면 ${b.page_count}페이지` : (b.chunk_done > 0 ? `청크 ${b.chunk_done}개 완료` : '준비 중');
+
+  const badge = $('bookStatusBadge');
+  badge.className = `status-badge ${b.status}`;
+  badge.textContent = statusLabel(b.status);
+
+  if (b.has_cover) {
+    $('bookCover').src = `/api/books/${encodeURIComponent(b.name)}/cover?t=${Math.floor(b.updated_at || 0)}`;
+    $('bookCover').classList.remove('hidden');
+    $('bookCoverFallback').classList.add('hidden');
+  } else {
+    $('bookCover').classList.add('hidden');
+    $('bookCoverFallback').classList.remove('hidden');
+  }
+
+  $('resumeBtn').classList.toggle('hidden', b.status === 'running' || b.status === 'done');
+
+  updateStepper(b);
+
+  // Progress card
+  const showProgress = b.status === 'running' || b.status === 'error';
+  $('progressCard').classList.toggle('hidden', !showProgress);
+  if (showProgress && b.job) {
+    $('progressTitle').textContent = b.status === 'error' ? '오류가 발생했습니다' : '변환 진행 중...';
+    $('progressMessage').textContent = b.job.message || '';
+    const pct = Math.max(0, Math.min(100, Number(b.job.percent) || 0));
+    $('progressPct').textContent = `${pct.toFixed(0)}%`;
+    $('progressFill').style.width = `${pct}%`;
+    if (b.job.speed && b.job.speed > 0) {
+      $('progressSpeed').textContent = `${b.job.speed.toFixed(2)} 쪽/초`;
+      $('progressSpeed').classList.remove('hidden');
+    } else {
+      $('progressSpeed').classList.add('hidden');
+    }
+  }
+
+  // Outputs
+  const hasAnyOut = b.outputs && (b.outputs.pdf.exists || b.outputs.epub.exists || b.outputs.md.exists);
+  $('outputsSection').classList.toggle('hidden', !hasAnyOut);
+  if (hasAnyOut) {
+    const enc = encodeURIComponent(b.name);
+    $('sizePdf').textContent = fmtBytes(b.outputs.pdf.size);
+    $('dlPdf').href = `/api/books/${enc}/download/pdf`;
+    $('sizeEpub').textContent = fmtBytes(b.outputs.epub.size);
+    $('dlEpub').href = `/api/books/${enc}/download/epub`;
+    $('sizeMd').textContent = fmtBytes(b.outputs.md.size);
+    $('dlMd').href = `/api/books/${enc}/download/md`;
+  }
+
+  // TOC Studio
+  const entries = b.heading_entries || [];
+  const showToc = b.status !== 'running' && entries.length > 0;
+  $('tocStudio').classList.toggle('hidden', !showToc);
+  if (showToc) {
+    renderTocList(entries, state.draftLevels);
+  }
+}
+
+function renderTocList(entries, levels) {
+  const list = $('tocList');
+  list.innerHTML = '';
+
+  const maxH = Math.max(0.01, ...entries.map((e) => Number(e.line_h_ratio) || 0));
+  const kept = levels.filter((lv) => lv > 0).length;
+  const dropped = levels.length - kept;
+  $('tocStats').textContent = `제목 ${kept}개 사용 중` + (dropped > 0 ? ` · ${dropped}개 제거됨` : '');
+  $('dirtyBadge').classList.toggle('hidden', !state.dirty);
+  $('saveTocBtn').disabled = !state.dirty;
+
+  entries.forEach((e, idx) => {
+    const lv = Number(levels[idx] ?? 2);
+    const row = document.createElement('div');
+    row.className = `toc-row lv-${lv}${lv === 0 ? ' dropped' : ''}`;
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'toc-row-title';
+    const textSpan = document.createElement('span');
+    textSpan.textContent = e.title;
+    titleWrap.appendChild(textSpan);
+
+    // Visual font-height indicator
+    const hBar = document.createElement('div');
+    hBar.className = 'toc-height-bar';
+    const hRatio = Number(e.line_h_ratio) || 0;
+    hBar.title = hRatio > 0 ? `글자 높이 ${(hRatio * 100).toFixed(1)}%` : '높이 정보 없음';
+    const hFill = document.createElement('div');
+    hFill.className = 'toc-height-fill';
+    hFill.style.width = `${Math.max(10, Math.round((hRatio / maxH) * 100))}%`;
+    hBar.appendChild(hFill);
+
+    const pagePill = document.createElement('span');
+    pagePill.className = 'toc-page-pill';
+    pagePill.textContent = `p.${e.page_num}`;
+
+    const btnGroup = document.createElement('div');
+    btnGroup.className = 'lvl-group';
+    [
+      { val: 1, label: 'L1', cls: 'l1' },
+      { val: 2, label: 'L2', cls: 'l2' },
+      { val: 3, label: 'L3', cls: 'l3' },
+      { val: 0, label: '✕', cls: 'l0' },
+    ].forEach((opt) => {
+      const btn = document.createElement('button');
+      btn.className = `lvl-btn ${opt.cls}${lv === opt.val ? ' active' : ''}`;
+      btn.textContent = opt.label;
+      btn.title = opt.val === 0 ? '제목에서 제거 (본문으로 강등)' : `${opt.label} 수준으로 변경`;
+      btn.addEventListener('click', () => {
+        state.draftLevels[idx] = opt.val;
+        state.dirty = true;
+        renderTocList(entries, state.draftLevels);
+      });
+      btnGroup.appendChild(btn);
+    });
+
+    row.appendChild(titleWrap);
+    row.appendChild(hBar);
+    row.appendChild(pagePill);
+    row.appendChild(btnGroup);
+    list.appendChild(row);
+  });
+}
+
+// Upload handling
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f.name.toLowerCase().endsWith('.pdf'));
+  if (files.length === 0) {
+    showToast('PDF 파일만 업로드할 수 있습니다.');
+    return;
+  }
+
+  let lastName = null;
+  for (const file of files) {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('split_mode', $('optSplitMode').value || 'auto');
+    fd.append('workers', $('optWorkers').value || '8');
+    fd.append('chunk_pages', $('optChunkPages').value || '20');
+    try {
+      const res = await api('/api/upload', { method: 'POST', body: fd });
+      lastName = res.book_name;
+      showToast(`"${res.book_name}" 병렬 변환 시작!`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  await loadBooks();
+  if (lastName) await selectBook(lastName, true);
+}
+
+function wireDropzone(el) {
+  el.addEventListener('click', () => $('fileInput').click());
+  el.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    el.classList.add('dragover');
+  });
+  el.addEventListener('dragleave', () => el.classList.remove('dragover'));
+  el.addEventListener('drop', (e) => {
+    e.preventDefault();
+    el.classList.remove('dragover');
+    uploadFiles(e.dataTransfer.files);
+  });
+}
+wireDropzone($('sidebarDrop'));
+wireDropzone($('heroDrop'));
+$('fileInput').addEventListener('change', (e) => {
+  uploadFiles(e.target.files);
+  e.target.value = '';
+});
+
+// Actions
+$('openFolderBtn').addEventListener('click', async () => {
+  if (!state.activeBookName) return;
+  try {
+    await api(`/api/books/${encodeURIComponent(state.activeBookName)}/open-folder`, { method: 'POST' });
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('resumeBtn').addEventListener('click', async () => {
+  if (!state.activeBookName) return;
+  try {
+    await api(`/api/books/${encodeURIComponent(state.activeBookName)}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        split_mode: $('optSplitMode').value || 'auto',
+        workers: parseInt($('optWorkers').value, 10) || 8,
+        chunk_pages: parseInt($('optChunkPages').value, 10) || 20,
+      }),
+    });
+    showToast('이어서 변환을 시작했습니다!');
+    await selectBook(state.activeBookName, false);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('copyPromptBtn').addEventListener('click', async () => {
+  const prompt = state.activeBook && state.activeBook.toc_prompt;
+  if (!prompt) {
+    showToast('복사할 제목 목록이 없습니다.');
+    return;
+  }
+  await navigator.clipboard.writeText(prompt);
+  showToast('프롬프트 복사됨! Shift+Alt+G → Ctrl+V → Enter');
+});
+
+$('applyJsonBtn').addEventListener('click', async () => {
+  const raw = ($('geminiJsonInput').value || '').trim();
+  if (!raw || !state.activeBookName) {
+    showToast('제미나이가 출력한 JSON 배열을 붙여넣어 주세요.');
+    return;
+  }
+  $('applyJsonBtn').disabled = true;
+  try {
+    const updated = await api(`/api/books/${encodeURIComponent(state.activeBookName)}/toc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reviewed_json: raw }),
+    });
+    state.activeBook = updated;
+    state.draftLevels = [...(updated.current_levels || [])];
+    state.dirty = false;
+    $('geminiJsonInput').value = '';
+    renderWorkspace();
+    showToast('제미나이 JSON 반영 및 PDF · EPUB · MD 재조립 완료!');
+  } catch (err) {
+    showToast(err.message, 3600);
+  } finally {
+    $('applyJsonBtn').disabled = false;
+  }
+});
+
+$('saveTocBtn').addEventListener('click', async () => {
+  if (!state.activeBookName || !state.dirty) return;
+  $('saveTocBtn').disabled = true;
+  try {
+    const updated = await api(`/api/books/${encodeURIComponent(state.activeBookName)}/toc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ levels: state.draftLevels }),
+    });
+    state.activeBook = updated;
+    state.draftLevels = [...(updated.current_levels || [])];
+    state.dirty = false;
+    renderWorkspace();
+    showToast('목차 변경사항 적용 및 재조립 완료!');
+  } catch (err) {
+    showToast(err.message, 3600);
+    $('saveTocBtn').disabled = false;
+  }
+});
+
+$('previewMdBtn').addEventListener('click', () => {
+  $('mdPreviewContent').textContent = (state.activeBook && state.activeBook.md_preview) || '(내용 없음)';
+  $('mdModal').classList.remove('hidden');
+});
+$('closeMdBtn').addEventListener('click', () => $('mdModal').classList.add('hidden'));
+$('mdModalBackdrop').addEventListener('click', () => $('mdModal').classList.add('hidden'));
+$('copyMdBtn').addEventListener('click', async () => {
+  if (!state.activeBookName) return;
+  try {
+    const res = await fetch(`/api/books/${encodeURIComponent(state.activeBookName)}/download/md`);
+    const txt = await res.text();
+    await navigator.clipboard.writeText(txt);
+    showToast('Markdown 전체 복사 완료! AI에 바로 붙여넣으세요.');
+  } catch (err) {
+    showToast('복사 실패: ' + err.message);
+  }
+});
+
+$('gitPullBtn').addEventListener('click', async () => {
+  $('gitPullBtn').disabled = true;
+  try {
+    const res = await api('/api/git-pull', { method: 'POST' });
+    showToast(res.ok ? `동기화 완료 (${res.git_commit || ''})` : `동기화 실패: ${res.message}`, 3200);
+    await loadHealth();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    $('gitPullBtn').disabled = false;
+  }
+});
+
+(async function init() {
+  await Promise.all([loadHealth(), loadBooks()]);
+  const params = new URLSearchParams(location.search);
+  const requested = params.get('book');
+  if (requested) {
+    await selectBook(requested, true);
+  } else if (state.books.length > 0 && state.books[0].status === 'running') {
+    await selectBook(state.books[0].name, true);
+  }
+})();

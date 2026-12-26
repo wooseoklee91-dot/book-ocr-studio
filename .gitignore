@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+server.log
+_smoke*/
+output/
+*.pdf
+*.epub
+.DS_Store
+Thumbs.db

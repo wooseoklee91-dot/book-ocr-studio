@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Book OCR Studio</title>
+  <link rel="icon" href="/app.ico" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand-row">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+              <path d="M12 7h4M12 11h4"/>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-name">Book OCR Studio</div>
+            <div class="brand-sub">Local · OpenVINO · EPUB</div>
+          </div>
+        </div>
+        <button id="themeToggle" class="icon-circle" title="라이트/다크 테마 전환" aria-label="테마 전환">
+          <span id="themeIcon">◐</span>
+        </button>
+      </div>
+
+      <!-- Dropzone Card -->
+      <div id="sidebarDrop" class="drop-card">
+        <input id="fileInput" type="file" accept=".pdf,application/pdf" multiple hidden />
+        <div class="drop-icon">↑</div>
+        <div class="drop-title">PDF 끌어놓기 또는 선택</div>
+        <div class="drop-sub">크롬 캡처 `*_image.pdf` 여러 권 가능</div>
+      </div>
+
+      <details class="quick-opts">
+        <summary>변환 옵션</summary>
+        <div class="opts-grid">
+          <label class="opt">
+            <span>양면 분할</span>
+            <select id="optSplitMode">
+              <option value="auto" selected>자동 감지</option>
+              <option value="always">항상 좌/우 분할</option>
+              <option value="never">분할 안 함</option>
+            </select>
+          </label>
+          <label class="opt">
+            <span>병렬 워커</span>
+            <input id="optWorkers" type="number" min="1" max="16" value="8" />
+          </label>
+          <label class="opt">
+            <span>청크 페이지</span>
+            <input id="optChunkPages" type="number" min="5" max="60" step="5" value="20" />
+          </label>
+        </div>
+      </details>
+
+      <!-- Library List -->
+      <div class="section-label">
+        <span>내 서재</span>
+        <span id="bookCountBadge" class="count-pill">0</span>
+      </div>
+      <div id="bookList" class="book-list"></div>
+
+      <!-- Footer -->
+      <div class="sidebar-footer">
+        <div id="hwPill" class="hw-pill">연결 중...</div>
+        <button id="gitPullBtn" class="btn-sync" title="GitHub에서 최신 업데이트 받기">
+          ↻ GitHub 동기화
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- Empty Welcome View -->
+      <section id="emptyView" class="empty-view">
+        <div class="hero">
+          <span class="eyebrow">ZERO QUOTA · LOCAL PARALLEL STUDIO</span>
+          <h1>스크린샷 PDF를<br/><em>구조화된 책</em>으로 바꿉니다</h1>
+          <p class="hero-desc">
+            Colab GPU 한도 걱정 없이 내 PC의 멀티코어와 Intel OpenVINO로<br/>
+            양면 자르기 → 병렬 OCR → 목차 스트럭처링 → PDF · EPUB · MD를 한 번에 처리합니다.
+          </p>
+
+          <div id="heroDrop" class="hero-drop">
+            <div class="hero-drop-inner">
+              <span class="hero-drop-badge">PDF</span>
+              <div>
+                <strong>여기에 `*_image.pdf` 파일을 끌어다 놓으세요</strong>
+                <p>또는 클릭해서 파일 선택 · 크롬 확장에서 <em>[로컬 Studio로 보내기]</em>로 바로 전송 가능</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="mini-steps">
+            <div class="mini-step"><span>01</span><strong>양면 자르기</strong><p>빈 흰 페이지·진행 바 자동 제거</p></div>
+            <div class="mini-step"><span>02</span><strong>병렬 OCR</strong><p>PP-OCRv5 Korean · OpenVINO</p></div>
+            <div class="mini-step"><span>03</span><strong>스트럭처링</strong><p>글자 크기 분석 + 제미나이 검토</p></div>
+            <div class="mini-step"><span>04</span><strong>3종 완성</strong><p>북마크 PDF · 반응형 EPUB · MD</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Active Book Studio View -->
+      <section id="bookView" class="book-view hidden">
+        <header class="book-header">
+          <div class="book-meta-wrap">
+            <div class="cover-frame">
+              <img id="bookCover" alt="표지" class="hidden" />
+              <div id="bookCoverFallback" class="cover-fallback">PDF</div>
+            </div>
+            <div>
+              <div class="status-line">
+                <span id="bookStatusBadge" class="status-badge">대기</span>
+                <span id="bookPagesMeta" class="meta-text">0페이지</span>
+              </div>
+              <h2 id="bookTitle" class="book-title">책 제목</h2>
+              <p id="bookDirText" class="book-path"></p>
+            </div>
+          </div>
+          <div class="header-actions">
+            <button id="resumeBtn" class="btn btn-secondary hidden">↻ 이어서 변환</button>
+            <button id="openFolderBtn" class="btn btn-secondary">탐색기에서 열기</button>
+          </div>
+        </header>
+
+        <!-- 4-Stage Visual Stepper -->
+        <div class="stepper" id="stepper">
+          <div class="step" data-step="split">
+            <div class="step-num">1</div>
+            <div class="step-text"><strong>양면 자르기</strong><span>빈 페이지 제거</span></div>
+          </div>
+          <div class="step-line"></div>
+          <div class="step" data-step="ocr">
+            <div class="step-num">2</div>
+            <div class="step-text"><strong>병렬 OCR</strong><span>PP-OCRv5 · OpenVINO</span></div>
+          </div>
+          <div class="step-line"></div>
+          <div class="step" data-step="structure">
+            <div class="step-num">3</div>
+            <div class="step-text"><strong>스트럭처링</strong><span>목차 · 띄어쓰기</span></div>
+          </div>
+          <div class="step-line"></div>
+          <div class="step" data-step="export">
+            <div class="step-num">4</div>
+            <div class="step-text"><strong>PDF · EPUB · MD</strong><span>다운로드 준비</span></div>
+          </div>
+        </div>
+
+        <!-- Live Progress Card -->
+        <section id="progressCard" class="panel progress-card hidden">
+          <div class="progress-top">
+            <div>
+              <strong id="progressTitle">변환 준비 중...</strong>
+              <p id="progressMessage" class="muted"></p>
+            </div>
+            <div class="progress-stats">
+              <span id="progressSpeed" class="stat-chip hidden"></span>
+              <span id="progressPct" class="pct-label">0%</span>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div id="progressFill" class="progress-fill"></div>
+          </div>
+        </section>
+
+        <!-- Outputs Row -->
+        <section id="outputsSection" class="outputs-grid hidden">
+          <div class="output-card" id="cardPdf">
+            <div class="out-head">
+              <span class="file-tag tag-pdf">PDF</span>
+              <span id="sizePdf" class="file-size">—</span>
+            </div>
+            <h3>구조화 PDF</h3>
+            <p>단면 정리 + 접기/펼치기 목차. 삼성노트 · 굿노트 · Drive 자동 OCR 호환</p>
+            <a id="dlPdf" class="btn btn-primary btn-full" href="#" download>PDF 다운로드</a>
+          </div>
+
+          <div class="output-card" id="cardEpub">
+            <div class="out-head">
+              <span class="file-tag tag-epub">EPUB</span>
+              <span id="sizeEpub" class="file-size">—</span>
+            </div>
+            <h3>EPUB3 전자책</h3>
+            <p>비율 유지 표지 · 중첩 목차 · 다크모드/폰/태블릿/E-ink 반응형 최적화</p>
+            <a id="dlEpub" class="btn btn-primary btn-full" href="#" download>EPUB 다운로드</a>
+          </div>
+
+          <div class="output-card" id="cardMd">
+            <div class="out-head">
+              <span class="file-tag tag-md">MD</span>
+              <span id="sizeMd" class="file-size">—</span>
+            </div>
+            <h3>Markdown 텍스트</h3>
+            <p>AI(ChatGPT · Gemini · NotebookLM) · Notion · Obsidian용 정리 본문</p>
+            <div class="out-actions">
+              <a id="dlMd" class="btn btn-secondary" href="#" download>다운로드</a>
+              <button id="previewMdBtn" class="btn btn-secondary">미리보기</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Interactive Structuring Studio (Step 3) -->
+        <section id="tocStudio" class="panel toc-studio hidden">
+          <div class="panel-header">
+            <div>
+              <h3>스트럭처링 스튜디오 (목차 편집 · 제미나이 검토)</h3>
+              <p class="muted">OCR을 다시 돌리지 않고 <strong>1~2초 만에</strong> PDF 북마크 · EPUB · MD를 재조립합니다.</p>
+            </div>
+            <div class="toc-header-actions">
+              <span id="dirtyBadge" class="dirty-badge hidden">변경됨</span>
+              <button id="saveTocBtn" class="btn btn-primary" disabled>변경사항 즉시 적용</button>
+            </div>
+          </div>
+
+          <!-- Zero-API Gemini Review Bar -->
+          <div class="gemini-bar">
+            <div class="gemini-bar-head">
+              <div>
+                <strong>무료 제미나이(<code>Shift+Alt+G</code>) 목차 검토</strong>
+                <span class="muted"> · 1) 프롬프트 복사 → 2) Shift+Alt+G에 붙여넣고 Enter → 3) 응답 JSON 붙여넣기</span>
+              </div>
+              <button id="copyPromptBtn" class="btn btn-secondary">📋 프롬프트 복사</button>
+            </div>
+            <div class="gemini-input-row">
+              <textarea id="geminiJsonInput" rows="2" placeholder='제미나이가 출력한 JSON 배열([{"id": 0, "level": 1}, ...])을 여기에 붙여넣으세요.'></textarea>
+              <button id="applyJsonBtn" class="btn btn-accent">JSON 반영 &amp;<br/>1초 재조립</button>
+            </div>
+          </div>
+
+          <!-- Interactive Tree -->
+          <div class="toc-toolbar">
+            <span id="tocStats" class="muted">제목 후보 0개</span>
+            <div class="toc-legend">
+              <span class="lg lg-1">L1 대제목</span>
+              <span class="lg lg-2">L2 소제목</span>
+              <span class="lg lg-3">L3 세부</span>
+              <span class="lg lg-0">✕ 제거(본문)</span>
+            </div>
+          </div>
+          <div id="tocList" class="toc-list"></div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <!-- Markdown Preview Modal -->
+  <div id="mdModal" class="modal hidden">
+    <div class="modal-backdrop" id="mdModalBackdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <h3>Markdown 미리보기 (앞부분)</h3>
+        <div class="modal-actions">
+          <button id="copyMdBtn" class="btn btn-secondary">전체 복사</button>
+          <button id="closeMdBtn" class="btn btn-ghost">닫기</button>
+        </div>
+      </div>
+      <pre id="mdPreviewContent" class="md-pre"></pre>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,479 @@
+"""
+Book OCR Studio — Local FastAPI Backend
+Serves the modern web UI from ./web and runs local parallel OpenVINO RapidOCR jobs.
+Also accepts direct PDF uploads from the Chrome extension (http://127.0.0.1:8765/api/upload).
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+import pymupdf
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import local_pipeline as lp
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+WEB_DIR = os.path.join(SCRIPT_DIR, "web")
+OUTPUT_ROOT = os.path.join(os.path.expanduser("~"), "Downloads", "AutoOCR_Output")
+os.makedirs(OUTPUT_ROOT, exist_ok=True)
+os.makedirs(WEB_DIR, exist_ok=True)
+
+lp.load_dotenv(os.path.join(SCRIPT_DIR, ".env"))
+
+app = FastAPI(title="Book OCR Studio", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# In-memory job tracker guarded by a lock
+_JOBS_LOCK = threading.Lock()
+_JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _sanitize_book_name(raw_name: str) -> str:
+    base = os.path.splitext(os.path.basename(raw_name))[0]
+    for suffix in ("_image", "_split", "_structured"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", base).strip()
+    return cleaned or f"book_{int(time.time())}"
+
+
+def _book_dir(book_name: str) -> str:
+    safe = os.path.basename(book_name)
+    full = os.path.normpath(os.path.join(OUTPUT_ROOT, safe))
+    if not full.startswith(os.path.normpath(OUTPUT_ROOT)):
+        raise HTTPException(status_code=400, detail="잘못된 책 이름입니다.")
+    return full
+
+
+def _get_git_commit() -> str:
+    try:
+        res = subprocess.run(
+            ["git", "-C", SCRIPT_DIR, "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "local"
+
+
+def _get_openvino_devices() -> List[str]:
+    try:
+        import openvino as ov
+        return list(ov.Core().available_devices)
+    except Exception:
+        return ["CPU"]
+
+
+def _file_info(path: str) -> Dict[str, Any]:
+    if os.path.isfile(path):
+        return {"exists": True, "size": os.path.getsize(path), "name": os.path.basename(path)}
+    return {"exists": False, "size": 0, "name": os.path.basename(path)}
+
+
+def _read_book_summary(name: str) -> Optional[Dict[str, Any]]:
+    bdir = os.path.join(OUTPUT_ROOT, name)
+    if not os.path.isdir(bdir):
+        return None
+
+    split_pdf = os.path.join(bdir, f"{name}_split.pdf")
+    struct_pdf = os.path.join(bdir, f"{name}_structured.pdf")
+    epub_path = os.path.join(bdir, f"{name}.epub")
+    md_path = os.path.join(bdir, f"{name}.md")
+    meta_path = os.path.join(bdir, f"{name}_toc_meta.json")
+    input_pdf = os.path.join(bdir, "input.pdf")
+    chunks_dir = os.path.join(bdir, "chunks")
+
+    page_count = 0
+    if os.path.isfile(split_pdf):
+        try:
+            with pymupdf.open(split_pdf) as d:
+                page_count = len(d)
+        except Exception:
+            pass
+
+    chunk_done = 0
+    if os.path.isdir(chunks_dir):
+        chunk_done = len([f for f in os.listdir(chunks_dir) if f.endswith(".json")])
+
+    with _JOBS_LOCK:
+        job = dict(_JOBS.get(name) or {})
+
+    is_running = bool(job.get("running"))
+    has_outputs = os.path.isfile(struct_pdf) and os.path.isfile(epub_path) and os.path.isfile(md_path)
+    if is_running:
+        status = "running"
+    elif job.get("stage") == "error":
+        status = "error"
+    elif has_outputs:
+        status = "done"
+    elif os.path.isfile(input_pdf) or os.path.isfile(split_pdf):
+        status = "partial"
+    else:
+        status = "empty"
+
+    mtime = os.path.getmtime(bdir)
+    for p in (struct_pdf, epub_path, md_path, meta_path, split_pdf, input_pdf):
+        if os.path.isfile(p):
+            mtime = max(mtime, os.path.getmtime(p))
+
+    return {
+        "name": name,
+        "status": status,
+        "page_count": page_count,
+        "chunk_done": chunk_done,
+        "has_cover": os.path.isfile(split_pdf),
+        "has_toc_meta": os.path.isfile(meta_path),
+        "outputs": {
+            "pdf": _file_info(struct_pdf),
+            "epub": _file_info(epub_path),
+            "md": _file_info(md_path),
+            "split": _file_info(split_pdf),
+        },
+        "job": job or None,
+        "updated_at": mtime,
+    }
+
+
+def _start_book_job(
+    book_name: str,
+    input_pdf_path: str,
+    split_mode: str = "auto",
+    workers: int = 8,
+    chunk_pages: int = 20,
+    backend: str = "auto",
+) -> None:
+    def _runner() -> None:
+        def _cb(ev: Dict[str, Any]) -> None:
+            with _JOBS_LOCK:
+                cur = _JOBS.setdefault(book_name, {})
+                cur.update(ev)
+                cur["running"] = ev.get("stage") not in ("done", "error")
+                cur["updated_at"] = time.time()
+
+        try:
+            lp.process_book(
+                input_pdf_path=input_pdf_path,
+                output_dir=OUTPUT_ROOT,
+                workers=workers,
+                chunk_pages=chunk_pages,
+                backend=backend,
+                split_mode=split_mode,
+                skip_blank=True,
+                resume=True,
+                gemini_key=os.environ.get("GEMINI_API_KEY", ""),
+                gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+                book_name=book_name,
+                progress_cb=_cb,
+            )
+            with _JOBS_LOCK:
+                _JOBS[book_name].update({"running": False, "stage": "done", "percent": 100.0})
+        except Exception as exc:
+            with _JOBS_LOCK:
+                _JOBS[book_name] = {
+                    "running": False,
+                    "stage": "error",
+                    "percent": 0.0,
+                    "message": str(exc),
+                    "updated_at": time.time(),
+                }
+
+    with _JOBS_LOCK:
+        _JOBS[book_name] = {
+            "running": True,
+            "stage": "split",
+            "percent": 0.0,
+            "done": 0,
+            "total": 0,
+            "speed": 0.0,
+            "message": "작업 대기 중...",
+            "started_at": time.time(),
+            "updated_at": time.time(),
+        }
+
+    th = threading.Thread(target=_runner, daemon=True, name=f"ocr-{book_name}")
+    th.start()
+
+
+class TocUpdatePayload(BaseModel):
+    levels: Optional[List[int]] = None
+    reviewed_json: Optional[str] = None
+
+
+class ResumePayload(BaseModel):
+    split_mode: str = "auto"
+    workers: int = 8
+    chunk_pages: int = 20
+    backend: str = "auto"
+
+
+@app.get("/api/health")
+def api_health() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "app": "Book OCR Studio",
+        "cpu_threads": os.cpu_count() or 4,
+        "default_workers": min(8, max(2, (os.cpu_count() or 4) // 2)),
+        "openvino_devices": _get_openvino_devices(),
+        "output_root": OUTPUT_ROOT,
+        "git_commit": _get_git_commit(),
+    }
+
+
+@app.get("/api/books")
+def api_list_books() -> Dict[str, Any]:
+    items = []
+    if os.path.isdir(OUTPUT_ROOT):
+        for name in os.listdir(OUTPUT_ROOT):
+            summary = _read_book_summary(name)
+            if summary:
+                items.append(summary)
+    items.sort(key=lambda x: x["updated_at"], reverse=True)
+    return {"books": items, "output_root": OUTPUT_ROOT}
+
+
+@app.post("/api/upload")
+async def api_upload(
+    file: UploadFile = File(...),
+    split_mode: str = Form("auto"),
+    workers: int = Form(0),
+    chunk_pages: int = Form(20),
+    backend: str = Form("auto"),
+) -> Dict[str, Any]:
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="PDF 파일만 업로드할 수 있습니다.")
+
+    book_name = _sanitize_book_name(file.filename)
+    bdir = _book_dir(book_name)
+
+    with _JOBS_LOCK:
+        if (_JOBS.get(book_name) or {}).get("running"):
+            raise HTTPException(status_code=409, detail="이미 변환 중인 책입니다.")
+
+    os.makedirs(bdir, exist_ok=True)
+    input_pdf = os.path.join(bdir, "input.pdf")
+    with open(input_pdf, "wb") as out_f:
+        shutil.copyfileobj(file.file, out_f)
+
+    cpu_count = os.cpu_count() or 4
+    eff_workers = workers if workers > 0 else min(8, max(2, cpu_count // 2))
+    _start_book_job(
+        book_name=book_name,
+        input_pdf_path=input_pdf,
+        split_mode=split_mode,
+        workers=eff_workers,
+        chunk_pages=max(5, int(chunk_pages or 20)),
+        backend=backend,
+    )
+    return {"ok": True, "book_name": book_name}
+
+
+@app.get("/api/books/{book_name}")
+def api_get_book(book_name: str) -> Dict[str, Any]:
+    bdir = _book_dir(book_name)
+    summary = _read_book_summary(os.path.basename(bdir))
+    if not summary:
+        raise HTTPException(status_code=404, detail="책을 찾을 수 없습니다.")
+
+    meta_path = os.path.join(bdir, f"{summary['name']}_toc_meta.json")
+    heading_entries: List[Dict[str, Any]] = []
+    current_levels: List[int] = []
+    stage1_levels: List[int] = []
+    toc_prompt = ""
+
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            heading_entries = meta.get("heading_entries") or []
+            stage1_levels = meta.get("stage1_levels") or []
+            current_levels = meta.get("current_levels") or stage1_levels
+            if heading_entries:
+                toc_prompt = lp._build_manual_toc_prompt(heading_entries, current_levels)
+        except Exception:
+            pass
+
+    md_path = os.path.join(bdir, f"{summary['name']}.md")
+    md_preview = ""
+    if os.path.isfile(md_path):
+        try:
+            with open(md_path, "r", encoding="utf-8") as f:
+                md_preview = f.read(8000)
+        except Exception:
+            pass
+
+    summary.update({
+        "heading_entries": heading_entries,
+        "stage1_levels": stage1_levels,
+        "current_levels": current_levels,
+        "toc_prompt": toc_prompt,
+        "md_preview": md_preview,
+        "book_dir": bdir,
+    })
+    return summary
+
+
+@app.get("/api/books/{book_name}/cover")
+def api_get_cover(book_name: str):
+    bdir = _book_dir(book_name)
+    name = os.path.basename(bdir)
+    thumb_path = os.path.join(bdir, "cover_thumb.jpg")
+    split_pdf = os.path.join(bdir, f"{name}_split.pdf")
+
+    if not os.path.isfile(thumb_path):
+        if not os.path.isfile(split_pdf):
+            raise HTTPException(status_code=404, detail="표지 없음")
+        try:
+            with pymupdf.open(split_pdf) as d:
+                if len(d) == 0:
+                    raise HTTPException(status_code=404, detail="표지 없음")
+                pix = d[0].get_pixmap(dpi=80, colorspace=pymupdf.csRGB, alpha=False)
+                with open(thumb_path, "wb") as f:
+                    f.write(pix.tobytes("jpeg", jpg_quality=82))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    return FileResponse(thumb_path, media_type="image/jpeg")
+
+
+@app.post("/api/books/{book_name}/toc")
+def api_update_toc(book_name: str, payload: TocUpdatePayload) -> Dict[str, Any]:
+    bdir = _book_dir(book_name)
+    if not os.path.isdir(bdir):
+        raise HTTPException(status_code=404, detail="책을 찾을 수 없습니다.")
+
+    with _JOBS_LOCK:
+        if (_JOBS.get(os.path.basename(bdir)) or {}).get("running"):
+            raise HTTPException(status_code=409, detail="변환 작업이 끝난 뒤 목차를 수정할 수 있습니다.")
+
+    try:
+        if payload.reviewed_json and payload.reviewed_json.strip():
+            lp.apply_reviewed_toc(bdir, payload.reviewed_json)
+        elif payload.levels is not None:
+            lp.apply_level_list(bdir, payload.levels)
+        else:
+            raise HTTPException(status_code=400, detail="levels 또는 reviewed_json 중 하나를 보내 주세요.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    return api_get_book(book_name)
+
+
+@app.post("/api/books/{book_name}/resume")
+def api_resume_book(book_name: str, payload: ResumePayload) -> Dict[str, Any]:
+    bdir = _book_dir(book_name)
+    name = os.path.basename(bdir)
+    if not os.path.isdir(bdir):
+        raise HTTPException(status_code=404, detail="책을 찾을 수 없습니다.")
+
+    with _JOBS_LOCK:
+        if (_JOBS.get(name) or {}).get("running"):
+            return {"ok": False, "message": "이미 실행 중입니다."}
+
+    input_pdf = os.path.join(bdir, "input.pdf")
+    split_pdf = os.path.join(bdir, f"{name}_split.pdf")
+    target_pdf = input_pdf if os.path.isfile(input_pdf) else (split_pdf if os.path.isfile(split_pdf) else None)
+    if not target_pdf:
+        raise HTTPException(status_code=404, detail="재개할 PDF 파일이 없습니다.")
+
+    cpu_count = os.cpu_count() or 4
+    eff_workers = payload.workers if payload.workers > 0 else min(8, max(2, cpu_count // 2))
+    _start_book_job(
+        book_name=name,
+        input_pdf_path=target_pdf,
+        split_mode=payload.split_mode,
+        workers=eff_workers,
+        chunk_pages=max(5, int(payload.chunk_pages or 20)),
+        backend=payload.backend,
+    )
+    return {"ok": True, "book_name": name}
+
+
+@app.post("/api/books/{book_name}/open-folder")
+def api_open_folder(book_name: str) -> Dict[str, Any]:
+    bdir = _book_dir(book_name)
+    if not os.path.isdir(bdir):
+        raise HTTPException(status_code=404, detail="폴더가 없습니다.")
+    if os.name == "nt":
+        os.startfile(bdir)
+    return {"ok": True, "path": bdir}
+
+
+@app.get("/api/books/{book_name}/download/{kind}")
+def api_download(book_name: str, kind: str):
+    bdir = _book_dir(book_name)
+    name = os.path.basename(bdir)
+    mapping = {
+        "pdf": (f"{name}_structured.pdf", "application/pdf"),
+        "epub": (f"{name}.epub", "application/epub+zip"),
+        "md": (f"{name}.md", "text/markdown; charset=utf-8"),
+        "split": (f"{name}_split.pdf", "application/pdf"),
+    }
+    if kind not in mapping:
+        raise HTTPException(status_code=400, detail="지원하지 않는 파일 형식입니다.")
+    filename, media_type = mapping[kind]
+    full_path = os.path.join(bdir, filename)
+    if not os.path.isfile(full_path):
+        raise HTTPException(status_code=404, detail="파일이 아직 생성되지 않았습니다.")
+    return FileResponse(full_path, media_type=media_type, filename=filename)
+
+
+@app.delete("/api/books/{book_name}")
+def api_delete_book(book_name: str) -> Dict[str, Any]:
+    bdir = _book_dir(book_name)
+    name = os.path.basename(bdir)
+    with _JOBS_LOCK:
+        if (_JOBS.get(name) or {}).get("running"):
+            raise HTTPException(status_code=409, detail="변환 중인 책은 삭제할 수 없습니다.")
+        _JOBS.pop(name, None)
+    if os.path.isdir(bdir):
+        shutil.rmtree(bdir, ignore_errors=True)
+    return {"ok": True}
+
+
+@app.post("/api/git-pull")
+def api_git_pull() -> Dict[str, Any]:
+    if not os.path.isdir(os.path.join(SCRIPT_DIR, ".git")):
+        return {"ok": False, "message": "Git 저장소가 연결되어 있지 않습니다."}
+    try:
+        res = subprocess.run(
+            ["git", "-C", SCRIPT_DIR, "pull", "--ff-only"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        msg = (res.stdout or res.stderr or "").strip()
+        return {
+            "ok": res.returncode == 0,
+            "message": msg or "완료",
+            "git_commit": _get_git_commit(),
+        }
+    except Exception as exc:
+        return {"ok": False, "message": str(exc)}
+
+
+# Serve static frontend
+app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
