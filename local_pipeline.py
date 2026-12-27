@@ -1122,6 +1122,8 @@ def _rapidocr_output_to_markdown(
         use_h = float(np.median(non_fn_h if non_fn_h else [it["h"] for it in line["items"]]))
         line_rows.append({
             "text": joined,
+            "x0": min(it["x0"] for it in line["items"]),
+            "x1": max(it["x1"] for it in line["items"]),
             "y0": line["y0"],
             "y1": line["y1"],
             "h": use_h,
@@ -1131,10 +1133,20 @@ def _rapidocr_output_to_markdown(
         return "", []
 
     median_h = float(np.median([r["h"] for r in line_rows]))
+    body_rows = [r for r in line_rows if len(r["text"]) >= 12]
+    if len(body_rows) >= 3:
+        body_left = float(np.percentile([r["x0"] for r in body_rows], 15))
+        body_right = float(np.percentile([r["x1"] for r in body_rows], 85))
+    else:
+        body_left = min(r["x0"] for r in line_rows)
+        body_right = max(r["x1"] for r in line_rows)
+    body_width = max(0.0, body_right - body_left)
+
     blocks: List[str] = []
     headings_meta: List[Dict[str, Any]] = []
     cur_para: List[str] = []
     prev_y1 = None
+    prev_row = None
     prev_heading: Optional[Dict[str, Any]] = None
     safe_page_h = max(1.0, float(page_height))
 
@@ -1148,6 +1160,14 @@ def _rapidocr_output_to_markdown(
         ratio = row["h"] / max(1.0, median_h)
         gap = (row["y0"] - prev_y1) if prev_y1 is not None else 0.0
         txt = row["text"]
+
+        if _SCENE_BREAK_RE.match(txt) or _ROMAN_DIVIDER_RE.match(txt):
+            flush_para()
+            prev_heading = None
+            blocks.append(txt)
+            prev_y1 = row["y1"]
+            prev_row = row
+            continue
 
         is_big_candidate = ratio >= 1.18 and len(txt) <= 85 and _is_probable_heading(txt)
         if is_big_candidate:
@@ -1165,6 +1185,7 @@ def _rapidocr_output_to_markdown(
                 prev_heading["y1"] = row["y1"]
                 headings_meta[-1]["title"] = merged_title
                 prev_y1 = row["y1"]
+                prev_row = row
                 continue
 
             flush_para()
@@ -1178,11 +1199,25 @@ def _rapidocr_output_to_markdown(
             prev_heading = {"title": txt, "h": row["h"], "ratio": ratio, "y1": row["y1"]}
         else:
             prev_heading = None
-            if prev_y1 is not None and gap > median_h * 1.45:
+            is_gap_break = prev_y1 is not None and gap > median_h * 1.25
+            is_indent_break = (
+                bool(cur_para)
+                and body_width > median_h * 8
+                and (row["x0"] - body_left) >= median_h * 0.55
+            )
+            is_short_end_break = (
+                bool(cur_para)
+                and prev_row is not None
+                and body_width > median_h * 8
+                and (body_right - prev_row["x1"]) >= median_h * 2.8
+                and bool(_SENTENCE_END_RE.search(prev_row["text"]))
+            )
+            if is_gap_break or is_indent_break or is_short_end_break:
                 flush_para()
             cur_para.append(txt)
 
         prev_y1 = row["y1"]
+        prev_row = row
 
     flush_para()
     return "\n\n".join(blocks).strip(), headings_meta
@@ -2524,12 +2559,20 @@ def _inject_structured_headings_into_page(
     page_headings: List[Dict[str, Any]],
 ) -> str:
     """
-    Strip bogus OCR '#' markers on a page and inject authoritative structured TOC headings
-    at their matching lines (consuming wrapped 2nd heading lines and decorative chapter/part banners).
+    Strip bogus OCR '#' markers on a page while preserving blank-line paragraph breaks,
+    and inject authoritative structured TOC headings at their matching lines.
     """
     raw = _strip_viewer_footers_text(page_md or "")
-    lines = [re.sub(r"^#{1,3}\s*", "", ln).strip() for ln in raw.splitlines()]
-    lines = [ln for ln in lines if ln]
+    lines: List[str] = []
+    for ln in raw.splitlines():
+        s = re.sub(r"^#{1,3}\s*", "", ln).strip() if ln.strip() else ""
+        if not s:
+            if lines and lines[-1] != "":
+                lines.append("")
+        else:
+            lines.append(s)
+    while lines and lines[-1] == "":
+        lines.pop()
 
     if not page_headings:
         return "\n".join(lines)
@@ -2545,7 +2588,7 @@ def _inject_structured_headings_into_page(
         best_consume = 1
         best_sim = 0.0
         for i in range(len(lines)):
-            if i in used_line_idx:
+            if i in used_line_idx or not lines[i]:
                 continue
             l_loose = _strip_heading_prefix_loose(lines[i])
             sim1 = max(
@@ -2558,7 +2601,7 @@ def _inject_structured_headings_into_page(
                 best_sim = sim1
                 best_i = i
                 best_consume = 1
-            if i + 1 < len(lines) and (i + 1) not in used_line_idx:
+            if i + 1 < len(lines) and (i + 1) not in used_line_idx and lines[i + 1]:
                 combo = lines[i] + " " + lines[i + 1]
                 if len(combo) <= len(h["title"]) + 24:
                     c_loose = _strip_heading_prefix_loose(combo)
@@ -2577,10 +2620,10 @@ def _inject_structured_headings_into_page(
                 used_line_idx.add(k)
             # Also drop decorative banner lines immediately above (up to 3) or 1 line below
             for k in range(max(0, best_i - 3), best_i):
-                if k not in used_line_idx and _is_decorative_heading_banner(lines[k]):
+                if k not in used_line_idx and lines[k] and _is_decorative_heading_banner(lines[k]):
                     used_line_idx.add(k)
             below = best_i + best_consume
-            if below < len(lines) and below not in used_line_idx and _is_decorative_heading_banner(lines[below]):
+            if below < len(lines) and below not in used_line_idx and lines[below] and _is_decorative_heading_banner(lines[below]):
                 used_line_idx.add(below)
         else:
             unmatched_headings.append(h)
@@ -2588,9 +2631,10 @@ def _inject_structured_headings_into_page(
     # Prepend any heading whose OCR text was completely missing/garbled on this page
     for h in unmatched_headings:
         output_lines.append(f"{'#' * int(h['level'])} {h['title']}")
+        output_lines.append("")
         core = _strip_heading_prefix_loose(h["title"])
         for k in range(min(4, len(lines))):
-            if k in used_line_idx:
+            if k in used_line_idx or not lines[k]:
                 continue
             l_loose = _strip_heading_prefix_loose(lines[k])
             if _is_decorative_heading_banner(lines[k]) or (
@@ -2600,10 +2644,17 @@ def _inject_structured_headings_into_page(
 
     for i, ln in enumerate(lines):
         if i in heading_at_line:
+            if output_lines and output_lines[-1] != "":
+                output_lines.append("")
             for h in heading_at_line[i]:
                 output_lines.append(f"{'#' * int(h['level'])} {h['title']}")
+            output_lines.append("")
             continue
         if i in used_line_idx:
+            continue
+        if ln == "":
+            if output_lines and output_lines[-1] != "":
+                output_lines.append("")
             continue
         output_lines.append(ln)
 
@@ -2684,6 +2735,10 @@ def _clean_inline_hanja_ascii_noise(text: str) -> str:
     return text
 
 
+_SCENE_BREAK_RE = re.compile(r"^[\*\u2217·•─—\-](?:\s*[\*\u2217·•─—\-]){2,}$")
+_ROMAN_DIVIDER_RE = re.compile(r"^(?:I|II|III|IV|V|VI|VII|VIII|IX|X)$")
+
+
 def _is_structural_md_line(line: str) -> bool:
     return bool(re.match(r"^(#{1,6}\s|>\s?|[-*+]\s|\d+[.)]\s|\||!\[|```|~~~)", line.lstrip()))
 
@@ -2743,6 +2798,14 @@ def clean_korean_markdown(
                 flush_para()
                 continue
             if _VIEWER_FOOTER_RE.match(stripped):
+                continue
+            if _SCENE_BREAK_RE.match(stripped):
+                flush_para()
+                blocks.append(("struct", "***"))
+                continue
+            if _ROMAN_DIVIDER_RE.match(stripped):
+                flush_para()
+                blocks.append(("scene_num", stripped))
                 continue
             if _STANDALONE_PAGENUM_RE.match(stripped) and not re.match(r"^\d+[.)]\s", stripped):
                 continue
@@ -2941,6 +3004,16 @@ def build_epub_from_markdown(
     h2 { font-size: 1.25em; margin: 1.1em 0 0.5em; }
     h3 { font-size: 1.08em; margin: 0.9em 0 0.4em; }
     p { margin: 0.65em 0; text-indent: 0; }
+    hr {
+      border: none;
+      text-align: center;
+      margin: 1.4em 0;
+    }
+    hr::after {
+      content: "* * *";
+      letter-spacing: 0.45em;
+      opacity: 0.7;
+    }
     blockquote {
       border-left: 3px solid rgba(128, 128, 128, 0.45);
       padding-left: 0.9em;
