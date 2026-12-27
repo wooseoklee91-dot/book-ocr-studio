@@ -90,6 +90,156 @@ def _is_blank_page(gray: np.ndarray, ink_delta: float = 18.0, min_ink_ratio: flo
     return ink_ratio < min_ink_ratio
 
 
+def _deskew_rgb_gentle(rgb: np.ndarray) -> np.ndarray:
+    """Straighten slightly tilted book pages (0.35°..7.0°) to crisp 0.0° with white border fill."""
+    import cv2
+
+    h, w = rgb.shape[:2]
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    ds_w, ds_h = max(32, w // 8), max(32, h // 8)
+    g_small = cv2.resize(gray, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+    bg_small = cv2.GaussianBlur(
+        cv2.morphologyEx(g_small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))),
+        (0, 0),
+        sigmaX=7.0,
+    )
+    bg_full = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    norm_g = np.clip((gray.astype(np.float32) / np.maximum(bg_full.astype(np.float32), 20.0)) * 245.0, 0, 255).astype(np.uint8)
+    _, bin_inv = cv2.threshold(norm_g, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    angle = _estimate_skew_angle(bin_inv)
+    if 0.35 <= abs(angle) <= 7.0:
+        rot = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), angle, 1.0)
+        return cv2.warpAffine(
+            rgb,
+            rot,
+            (w, h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+    return rgb
+
+
+def _normalize_page_canvas(
+    rgb: np.ndarray,
+    target_w: int,
+    target_h: int,
+    is_cover: bool = False,
+) -> np.ndarray:
+    """
+    Center the page's text/content block on a uniform white (target_w x target_h) canvas
+    with clean consistent margins (ignoring tiny edge dust / tablet bezels).
+    Preserves full-bleed color covers without cropping.
+    """
+    import cv2
+
+    h, w = rgb.shape[:2]
+    if h < 40 or w < 40:
+        return cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+    # Full-bleed cover check: preserve artwork cleanly inside uniform target canvas
+    if is_cover:
+        edge_t = rgb[: max(2, h // 40), :, :]
+        edge_b = rgb[h - max(2, h // 40) :, :, :]
+        edge_l = rgb[:, : max(2, w // 40), :]
+        edge_r = rgb[:, w - max(2, w // 40) :, :]
+        border_mean = float(np.mean([edge_t.mean(), edge_b.mean(), edge_l.mean(), edge_r.mean()]))
+        if border_mean < 228.0:
+            canvas = np.full((target_h, target_w, 3), 255, dtype=np.uint8)
+            scale = min(target_w / float(w), target_h / float(h))
+            nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+            resized = cv2.resize(rgb, (nw, nh), interpolation=interp)
+            ox, oy = (target_w - nw) // 2, (target_h - nh) // 2
+            canvas[oy : oy + nh, ox : ox + nw] = resized
+            return canvas
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+    # 1) Trim thin dark scanner / bezel edges (up to 3.5% inward)
+    max_trim_x = int(w * 0.035)
+    max_trim_y = int(h * 0.035)
+    tx0, tx1, ty0, ty1 = 0, w, 0, h
+    while tx0 < max_trim_x and float(gray[:, tx0].mean()) < 185.0:
+        tx0 += 1
+    while tx1 > w - max_trim_x and float(gray[:, tx1 - 1].mean()) < 185.0:
+        tx1 -= 1
+    while ty0 < max_trim_y and float(gray[ty0, :].mean()) < 185.0:
+        ty0 += 1
+    while ty1 > h - max_trim_y and float(gray[ty1 - 1, :].mean()) < 185.0:
+        ty1 -= 1
+
+    work_rgb = rgb[ty0:ty1, tx0:tx1]
+    work_gray = gray[ty0:ty1, tx0:tx1]
+    wh, ww = work_gray.shape
+    if wh < 40 or ww < 40:
+        work_rgb, work_gray = rgb, gray
+        wh, ww = h, w
+
+    # 2) Illumination-normalized ink mask (ignores soft shadows & corner dust)
+    ds_w, ds_h = max(24, ww // 8), max(24, wh // 8)
+    g_small = cv2.resize(work_gray, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+    bg_small = cv2.GaussianBlur(
+        cv2.morphologyEx(g_small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))),
+        (0, 0),
+        sigmaX=6.0,
+    )
+    bg_full = cv2.resize(bg_small, (ww, wh), interpolation=cv2.INTER_LINEAR)
+    norm_g = np.clip((work_gray.astype(np.float32) / np.maximum(bg_full.astype(np.float32), 20.0)) * 248.0, 0, 255).astype(np.uint8)
+    ink = (norm_g < 212).astype(np.uint8)
+
+    # Suppress outer 1.5% edge noise and tiny specks
+    pad_e_x = max(2, int(ww * 0.015))
+    pad_e_y = max(2, int(wh * 0.015))
+    ink[:pad_e_y, :] = 0
+    ink[-pad_e_y:, :] = 0
+    ink[:, :pad_e_x] = 0
+    ink[:, -pad_e_x:] = 0
+    ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), dtype=np.uint8))
+
+    row_cnt = ink.sum(axis=1)
+    col_cnt = ink.sum(axis=0)
+    r_thresh = max(3, int(ww * 0.002))
+    c_thresh = max(3, int(wh * 0.002))
+    active_rows = np.where(row_cnt >= r_thresh)[0]
+    active_cols = np.where(col_cnt >= c_thresh)[0]
+
+    if len(active_rows) >= 10 and len(active_cols) >= 10:
+        # Ignore isolated single-line bottom corner marks by trimming thin 1-3px outliers only
+        y0, y1 = int(active_rows[0]), int(active_rows[-1]) + 1
+        x0, x1 = int(active_cols[0]), int(active_cols[-1]) + 1
+        # Small breathing pad around text block
+        x0 = max(0, x0 - 6)
+        y0 = max(0, y0 - 6)
+        x1 = min(ww, x1 + 6)
+        y1 = min(wh, y1 + 6)
+        crop = work_rgb[y0:y1, x0:x1]
+    else:
+        crop = work_rgb
+
+    ch, cw = crop.shape[:2]
+    margin_x = int(round(target_w * 0.085))
+    margin_y = int(round(target_h * 0.075))
+    inner_w = max(32, target_w - 2 * margin_x)
+    inner_h = max(32, target_h - 2 * margin_y)
+
+    scale = min(inner_w / float(max(1, cw)), inner_h / float(max(1, ch)))
+    # Avoid blowing up sparse divider pages (e.g. PART 2 card) or over-upscaling tiny crops
+    is_sparse = (cw < ww * 0.58) and (ch < wh * 0.58)
+    scale = min(scale, 1.05 if is_sparse else 1.12)
+
+    nw = max(1, min(target_w, int(round(cw * scale))))
+    nh = max(1, min(target_h, int(round(ch * scale))))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    resized = cv2.resize(crop, (nw, nh), interpolation=interp)
+
+    canvas = np.full((target_h, target_w, 3), 255, dtype=np.uint8)
+    ox = (target_w - nw) // 2
+    oy = (target_h - nh) // 2
+    canvas[oy : oy + nh, ox : ox + nw] = resized
+    return canvas
+
+
 def _encode_compact_page_jpeg(pix: pymupdf.Pixmap, jpeg_quality: int = 78) -> Tuple[int, int, bytes]:
     """
     Encode a rendered RGB pixmap into a compact JPEG.
@@ -131,14 +281,62 @@ def _get_page_native_zoom_cap(page: pymupdf.Page, pw: float, ph: float) -> float
     return 100.0
 
 
-def _split_slice_worker(args: Tuple[str, int, int, str, float, bool, int, int, int]) -> Tuple[int, List[Tuple[float, float, bytes]], int]:
-    """Top-level worker for Windows spawn: split a page range into compact single-page JPEGs (no upscaling)."""
-    input_pdf_path, start_idx, end_idx, split_mode, aspect_threshold, skip_blank, render_dpi, jpeg_quality, max_side_px = args
+def _encode_rgb_compact_jpeg(rgb: np.ndarray, jpeg_quality: int = 78) -> Tuple[int, int, bytes]:
+    """Encode an HxWx3 RGB uint8 numpy array into compact JPEG (auto-grayscale for B&W text pages)."""
+    import cv2
+
+    h, w = rgb.shape[:2]
+    sub = rgb[::4, ::4, :3].astype(np.int16)
+    diff = np.maximum(np.abs(sub[:, :, 0] - sub[:, :, 1]), np.abs(sub[:, :, 1] - sub[:, :, 2]))
+    is_mono = float(np.percentile(diff, 99.0)) < 14.0
+    params = [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)]
+    if is_mono:
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        ok, buf = cv2.imencode(".jpg", gray, params)
+    else:
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".jpg", bgr, params)
+    if not ok:
+        raise RuntimeError("JPEG 인코딩 실패")
+    return w, h, buf.tobytes()
+
+
+def _split_slice_worker(
+    args: Tuple[str, int, int, str, float, bool, int, int, int, int, int, bool]
+) -> Tuple[int, List[Tuple[float, float, bytes]], int]:
+    """
+    Top-level worker for Windows spawn: split a page range into uniform-size, deskewed,
+    margin-centered single-page JPEGs (fixing 90° outlier spreads automatically).
+    """
+    import cv2
+
+    (
+        input_pdf_path,
+        start_idx,
+        end_idx,
+        split_mode,
+        aspect_threshold,
+        skip_blank,
+        render_dpi,
+        jpeg_quality,
+        max_side_px,
+        target_w,
+        target_h,
+        majority_landscape,
+    ) = args
     doc = pymupdf.open(input_pdf_path)
     base_zoom = render_dpi / 72.0
+    out_w_pt = target_w * 72.0 / 150.0
+    out_h_pt = target_h * 72.0 / 150.0
 
     pages_out: List[Tuple[float, float, bytes]] = []
     dropped_blanks = 0
+
+    def _finalize_half(rgb_arr: np.ndarray, is_cover: bool) -> Tuple[float, float, bytes]:
+        deskewed = rgb_arr if is_cover else _deskew_rgb_gentle(rgb_arr)
+        normed = _normalize_page_canvas(deskewed, target_w, target_h, is_cover=is_cover)
+        _, _, jpg_bytes = _encode_rgb_compact_jpeg(normed, jpeg_quality=jpeg_quality)
+        return (out_w_pt, out_h_pt, jpg_bytes)
 
     try:
         for idx in range(start_idx, end_idx):
@@ -150,6 +348,34 @@ def _split_slice_worker(args: Tuple[str, int, int, str, float, bool, int, int, i
             native_cap = _get_page_native_zoom_cap(page, pw, ph)
             g_zoom = min(40.0 / 72.0, 480.0 / max(1.0, max(pw, ph)))
             gutter_mat = pymupdf.Matrix(g_zoom, g_zoom)
+
+            # Sideways spread outlier (e.g. Google Drive accidentally saved a 2-page spread as portrait)
+            if majority_landscape and aspect <= 0.85:
+                full_zoom = min(base_zoom, native_cap, (max_side_px * 1.6) / max(1.0, max(pw, ph)))
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(full_zoom, full_zoom), colorspace=pymupdf.csRGB, alpha=False)
+                rgb_full = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
+                del pix
+                # Rotate 90° CCW to landscape spread before gutter check (Stage 2 fixes final 90/180/270 if needed)
+                rgb_land = cv2.rotate(rgb_full, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                gray_land = cv2.cvtColor(rgb_land, cv2.COLOR_RGB2GRAY)
+                gx = _find_gutter_x(gray_land)
+                left_g = gray_land[:, :gx]
+                right_g = gray_land[:, gx:]
+                left_blank = skip_blank and _is_blank_page(left_g)
+                right_blank = skip_blank and _is_blank_page(right_g)
+                if left_blank and right_blank:
+                    dropped_blanks += 2
+                    continue
+                if left_blank:
+                    dropped_blanks += 1
+                    pages_out.append(_finalize_half(rgb_land[:, gx:], False))
+                elif right_blank:
+                    dropped_blanks += 1
+                    pages_out.append(_finalize_half(rgb_land[:, :gx], False))
+                else:
+                    pages_out.append(_finalize_half(rgb_land[:, :gx], False))
+                    pages_out.append(_finalize_half(rgb_land[:, gx:], False))
+                continue
 
             should_split = (
                 split_mode == "always"
@@ -167,9 +393,9 @@ def _split_slice_worker(args: Tuple[str, int, int, str, float, bool, int, int, i
                         continue
                 zoom = min(base_zoom, native_cap, max_side_px / max(1.0, max(pw, ph)))
                 pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False)
-                px_w, px_h, jpg_bytes = _encode_compact_page_jpeg(pix, jpeg_quality=jpeg_quality)
+                rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
                 del pix
-                pages_out.append((px_w * 72.0 / 150.0, px_h * 72.0 / 150.0, jpg_bytes))
+                pages_out.append(_finalize_half(rgb, is_cover=(idx == 0)))
                 continue
 
             # Low-res gutter & blank check (capped to <=480px wide)
@@ -192,16 +418,17 @@ def _split_slice_worker(args: Tuple[str, int, int, str, float, bool, int, int, i
             gutter_pt = rect.x0 + pw * gx_ratio
             halves = []
             if not left_blank:
-                halves.append(pymupdf.Rect(rect.x0, rect.y0, gutter_pt, rect.y1))
+                halves.append((pymupdf.Rect(rect.x0, rect.y0, gutter_pt, rect.y1), False))
             if not right_blank:
-                halves.append(pymupdf.Rect(gutter_pt, rect.y0, rect.x1, rect.y1))
+                # Right half of page 0 is often the book cover when left half is blank
+                halves.append((pymupdf.Rect(gutter_pt, rect.y0, rect.x1, rect.y1), (idx == 0 and left_blank)))
 
-            for clip in halves:
+            for clip, is_cov in halves:
                 zoom = min(base_zoom, native_cap, max_side_px / max(1.0, max(clip.width, clip.height)))
                 pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, colorspace=pymupdf.csRGB, alpha=False)
-                px_w, px_h, jpg_bytes = _encode_compact_page_jpeg(pix, jpeg_quality=jpeg_quality)
+                rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
                 del pix
-                pages_out.append((px_w * 72.0 / 150.0, px_h * 72.0 / 150.0, jpg_bytes))
+                pages_out.append(_finalize_half(rgb, is_cover=is_cov))
     finally:
         doc.close()
         pymupdf.TOOLS.store_shrink(100)
@@ -221,11 +448,46 @@ def split_spread_pdf_parallel(
     workers: int = 8,
     progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[str, int]:
-    """Split a captured 2-page-spread PDF into compact single pages in parallel across CPU cores."""
+    """Split a captured 2-page-spread PDF into uniform-size, deskewed, centered single pages."""
     t0 = time.time()
     src = pymupdf.open(input_pdf_path)
     total_src = len(src)
+
+    # Detect majority orientation & compute clean uniform single-page target canvas
+    landscape_cnt = 0
+    single_aspects: List[float] = []
+    native_heights: List[float] = []
+    for i in range(total_src):
+        p = src[i]
+        pw, ph = float(p.rect.width), float(p.rect.height)
+        asp = pw / max(1.0, ph)
+        if asp >= aspect_threshold:
+            landscape_cnt += 1
+            single_aspects.append((pw * 0.5) / max(1.0, ph))
+        elif asp <= 0.85:
+            single_aspects.append(asp)
+        else:
+            single_aspects.append(asp)
+        imgs = p.get_images(full=True)
+        if len(imgs) == 1 and imgs[0][3] > 0:
+            iw, ih = float(imgs[0][2]), float(imgs[0][3])
+            native_heights.append(min(iw, ih) if asp >= aspect_threshold else ih)
+        else:
+            native_heights.append(ph * (render_dpi / 72.0))
     src.close()
+
+    majority_landscape = (landscape_cnt / max(1, total_src)) >= 0.75 and split_mode != "never"
+    med_aspect = float(np.median(single_aspects)) if single_aspects else 0.72
+    if majority_landscape:
+        med_aspect = max(0.58, min(0.90, med_aspect))
+    med_h = float(np.median(native_heights)) if native_heights else 1350.0
+    if med_aspect <= 1.0:
+        target_h = int(max(1050, min(max_side_px, round(med_h))))
+        target_w = int(max(680, min(max_side_px, round(target_h * med_aspect))))
+    else:
+        target_w = int(max(1050, min(max_side_px, round(med_h * med_aspect))))
+        target_h = int(max(680, min(max_side_px, round(target_w / max(0.5, med_aspect)))))
+    print(f"📐 페이지 규격 통일: {target_w}×{target_h}px (기울기 보정 · 여백 중앙 정렬, 가로 양면={majority_landscape})")
 
     eff_workers = max(1, min(workers, total_src))
     slice_size = max(1, (total_src + eff_workers - 1) // eff_workers)
@@ -240,6 +502,9 @@ def split_spread_pdf_parallel(
             render_dpi,
             jpeg_quality,
             max_side_px,
+            target_w,
+            target_h,
+            majority_landscape,
         )
         for s in range(0, total_src, slice_size)
     ]
@@ -753,8 +1018,93 @@ def _rapidocr_output_to_markdown(
     return "\n\n".join(blocks).strip(), headings_meta
 
 
+def _score_ocr_orientation(out: Any) -> Tuple[float, float, int]:
+    """
+    Score OCR output quality to distinguish upright horizontal Korean text from 90°/180°/270° rotated pages.
+    Includes horizontal box aspect ratio so 180° upright cleanly beats 270° sideways vertical text.
+    """
+    boxes = getattr(out, "boxes", None)
+    txts = getattr(out, "txts", None)
+    scores = getattr(out, "scores", None)
+    if txts is None or len(txts) == 0:
+        return 0.0, 0.0, 0
+    full = "".join(str(t) for t in txts if t)
+    if not full:
+        return 0.0, 0.0, 0
+    hangul = len(re.findall(r"[가-힣]", full))
+    non_space = max(1, len(full.replace(" ", "")))
+    hangul_ratio = hangul / float(non_space)
+    mean_conf = float(np.mean(scores)) if scores is not None and len(scores) > 0 else 0.0
+
+    horiz_cnt = 0
+    total_boxes = 0
+    if boxes is not None:
+        for b in boxes:
+            pts = np.asarray(b, dtype=np.float32)
+            bw = float(pts[:, 0].max() - pts[:, 0].min())
+            bh = float(pts[:, 1].max() - pts[:, 1].min())
+            total_boxes += 1
+            if bw >= bh * 0.9:
+                horiz_cnt += 1
+    horiz_ratio = (horiz_cnt / float(total_boxes)) if total_boxes > 0 else 1.0
+    q = mean_conf * (0.35 + 0.65 * hangul_ratio) * (0.20 + 0.80 * horiz_ratio) * min(1.0, len(full) / 20.0)
+    return q, mean_conf, len(full)
+
+
+def _apply_page_rotations_to_pdf(split_pdf_path: str, fix_rotations: Dict[int, int]) -> None:
+    """
+    Physically rotate upside-down / sideways pages (90/180/270° CW) in split_pdf_path,
+    re-normalize them onto the book's exact uniform canvas size, and save atomically.
+    """
+    import cv2
+
+    if not fix_rotations:
+        return
+    print(f"🔄 회전 페이지 자동 교정 중: {len(fix_rotations)}페이지 ({sorted(p + 1 for p in fix_rotations.keys())})")
+    rot_map = {
+        90: cv2.ROTATE_90_CLOCKWISE,
+        180: cv2.ROTATE_180,
+        270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+    }
+    doc = pymupdf.open(split_pdf_path)
+    out_doc = pymupdf.open()
+    try:
+        ref_rect = doc[0].rect
+        ref_w_pt, ref_h_pt = float(ref_rect.width), float(ref_rect.height)
+        target_w = int(round(ref_w_pt * 150.0 / 72.0))
+        target_h = int(round(ref_h_pt * 150.0 / 72.0))
+
+        for p_idx in range(len(doc)):
+            if p_idx not in fix_rotations:
+                out_doc.insert_pdf(doc, from_page=p_idx, to_page=p_idx)
+                continue
+            deg = int(fix_rotations[p_idx]) % 360
+            page = doc[p_idx]
+            pix = page.get_pixmap(dpi=150, colorspace=pymupdf.csRGB, alpha=False)
+            rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
+            del pix
+            if deg in rot_map:
+                rgb = cv2.rotate(rgb, rot_map[deg])
+            rgb = _deskew_rgb_gentle(rgb)
+            rgb = _normalize_page_canvas(rgb, target_w, target_h, is_cover=(p_idx == 0))
+            _, _, jpg_bytes = _encode_rgb_compact_jpeg(rgb, jpeg_quality=78)
+            np_page = out_doc.new_page(width=ref_w_pt, height=ref_h_pt)
+            np_page.insert_image(pymupdf.Rect(0, 0, ref_w_pt, ref_h_pt), stream=jpg_bytes)
+
+        tmp_path = f"{split_pdf_path}.rot.tmp"
+        out_doc.save(tmp_path, garbage=3, deflate=True)
+    finally:
+        out_doc.close()
+        doc.close()
+        pymupdf.TOOLS.store_shrink(100)
+    os.replace(tmp_path, split_pdf_path)
+    print(f"✅ 회전 교정 완료: {len(fix_rotations)}페이지 똑바로 정렬됨!")
+
+
 def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[int, int, int, float]:
-    """Top-level worker: OCR one page chunk and save its atomic JSON checkpoint."""
+    """Top-level worker: OCR one page chunk with zero-overhead 0/90/180/270 auto-orientation check."""
+    import cv2
+
     split_pdf_path, chunk_idx, start_p, end_p, render_dpi, cp_path, scan_mode = args
     global _WORKER_OCR_ENGINE
 
@@ -765,6 +1115,7 @@ def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[
 
     per_page_md: List[str] = []
     headings_meta: List[Dict[str, Any]] = []
+    page_rotations: Dict[str, int] = {}
 
     try:
         for local_idx, p_idx in enumerate(range(start_p, end_p)):
@@ -772,7 +1123,6 @@ def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[
             rect = page.rect
             eff_zoom = min(base_zoom, max_ocr_side / max(1.0, max(rect.width, rect.height)))
             pix = page.get_pixmap(matrix=pymupdf.Matrix(eff_zoom, eff_zoom), colorspace=pymupdf.csRGB, alpha=False)
-            # RapidOCR (OpenCV) expects BGR uint8 HxWx3 contiguous array
             rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
             bgr = np.ascontiguousarray(rgb[:, :, ::-1])
             h_px = pix.height
@@ -781,10 +1131,35 @@ def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[
             if scan_mode:
                 bgr = _enhance_camera_scan(bgr)
 
-            out = _WORKER_OCR_ENGINE(bgr)
+            best_out = _WORKER_OCR_ENGINE(bgr)
+            best_h = h_px
+            best_deg = 0
+            q0, conf0, chars0 = _score_ocr_orientation(best_out)
+            best_q = q0
+
+            # Only test rotations when the 0° OCR looks suspicious (upside-down / sideways / sparse)
+            if conf0 < 0.84 or q0 < 0.55 or chars0 < 20:
+                best_conf = conf0
+                for deg, code in (
+                    (180, cv2.ROTATE_180),
+                    (270, cv2.ROTATE_90_COUNTERCLOCKWISE),
+                    (90, cv2.ROTATE_90_CLOCKWISE),
+                ):
+                    rot_bgr = np.ascontiguousarray(cv2.rotate(bgr, code))
+                    rot_out = _WORKER_OCR_ENGINE(rot_bgr)
+                    rq, rconf, rchars = _score_ocr_orientation(rot_out)
+                    if rq > best_q + 0.12 and rconf >= 0.78:
+                        best_q = rq
+                        best_conf = rconf
+                        best_out = rot_out
+                        best_h = rot_bgr.shape[0]
+                        best_deg = deg
+                    del rot_bgr
+                if best_deg != 0:
+                    page_rotations[str(local_idx)] = best_deg
             del bgr
 
-            page_md, page_h_meta = _rapidocr_output_to_markdown(out, h_px)
+            page_md, page_h_meta = _rapidocr_output_to_markdown(best_out, best_h)
             per_page_md.append(page_md)
             for hm in page_h_meta:
                 hm["page_offset"] = local_idx
@@ -799,6 +1174,7 @@ def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[
         "per_page_md": per_page_md,
         "image_files": {},
         "headings_meta": headings_meta,
+        "page_rotations": page_rotations,
     }
     tmp_cp = f"{cp_path}.tmp"
     with open(tmp_cp, "w", encoding="utf-8") as f:
@@ -941,6 +1317,7 @@ def run_rapidocr_parallel(
 
     all_per_page_md: List[str] = []
     all_headings_meta: List[Dict[str, Any]] = []
+    all_fix_rotations: Dict[int, int] = {}
     for idx in range(num_chunks):
         with open(chunk_path(idx), "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -950,6 +1327,23 @@ def run_rapidocr_parallel(
             entry = dict(hm)
             entry["page_num"] = start_p + int(entry.get("page_offset", 0)) + 1
             all_headings_meta.append(entry)
+        for local_k, deg in (data.get("page_rotations") or {}).items():
+            try:
+                all_fix_rotations[start_p + int(local_k)] = int(deg)
+            except Exception:
+                pass
+
+    if missing and all_fix_rotations:
+        if progress_cb:
+            progress_cb({
+                "stage": "ocr",
+                "percent": 80.5,
+                "done": total_pages,
+                "total": total_pages,
+                "speed": 0.0,
+                "message": f"회전 페이지 {len(all_fix_rotations)}장 정방향 교정 중...",
+            })
+        _apply_page_rotations_to_pdf(split_pdf_path, all_fix_rotations)
 
     return all_per_page_md, all_headings_meta
 
