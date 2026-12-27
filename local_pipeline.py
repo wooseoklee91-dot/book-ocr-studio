@@ -443,16 +443,16 @@ def _split_slice_worker(
     out_w_pt = target_w * 72.0 / 150.0
     out_h_pt = target_h * 72.0 / 150.0
 
-    pages_out: List[Tuple[float, float, bytes]] = []
+    pages_out: List[Tuple[float, float, bytes, int]] = []
     dropped_blanks = 0
 
-    def _finalize_half(rgb_arr: np.ndarray, is_cover: bool) -> Tuple[float, float, bytes]:
+    def _finalize_half(rgb_arr: np.ndarray, is_cover: bool, src_idx: int) -> Tuple[float, float, bytes, int]:
         deskewed = rgb_arr if is_cover else _deskew_rgb_gentle(rgb_arr)
         normed = _normalize_page_canvas(deskewed, target_w, target_h, is_cover=is_cover)
         _, _, img_bytes = _encode_rgb_compact_page(
             normed, is_cover=is_cover, scan_mode=scan_mode, jpeg_quality=jpeg_quality
         )
-        return (out_w_pt, out_h_pt, img_bytes)
+        return (out_w_pt, out_h_pt, img_bytes, src_idx)
 
     try:
         for idx in range(start_idx, end_idx):
@@ -484,13 +484,13 @@ def _split_slice_worker(
                     continue
                 if left_blank:
                     dropped_blanks += 1
-                    pages_out.append(_finalize_half(rgb_land[:, gx:], False))
+                    pages_out.append(_finalize_half(rgb_land[:, gx:], False, idx))
                 elif right_blank:
                     dropped_blanks += 1
-                    pages_out.append(_finalize_half(rgb_land[:, :gx], False))
+                    pages_out.append(_finalize_half(rgb_land[:, :gx], False, idx))
                 else:
-                    pages_out.append(_finalize_half(rgb_land[:, :gx], False))
-                    pages_out.append(_finalize_half(rgb_land[:, gx:], False))
+                    pages_out.append(_finalize_half(rgb_land[:, :gx], False, idx))
+                    pages_out.append(_finalize_half(rgb_land[:, gx:], False, idx))
                 continue
 
             should_split = (
@@ -511,7 +511,7 @@ def _split_slice_worker(
                 pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False)
                 rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
                 del pix
-                pages_out.append(_finalize_half(rgb, is_cover=(idx == 0)))
+                pages_out.append(_finalize_half(rgb, is_cover=(idx == 0), src_idx=idx))
                 continue
 
             # Low-res gutter & blank check (capped to <=480px wide)
@@ -544,7 +544,7 @@ def _split_slice_worker(
                 pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, colorspace=pymupdf.csRGB, alpha=False)
                 rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
                 del pix
-                pages_out.append(_finalize_half(rgb, is_cover=is_cov))
+                pages_out.append(_finalize_half(rgb, is_cover=is_cov, src_idx=idx))
     finally:
         doc.close()
         pymupdf.TOOLS.store_shrink(100)
@@ -667,10 +667,20 @@ def split_spread_pdf_parallel(
                     _emit(15.0 * done_src / max(1, total_src), f"양면 분할 중 ({done_src}/{total_src}장, 빈 페이지 {total_dropped}장 제거)")
 
     out = pymupdf.open()
+    spread_pairs: List[List[int]] = []
+    prev_src_idx: Optional[int] = None
+    out_i = 0
     for s_idx in sorted(results_by_start.keys()):
-        for w_pt, h_pt, jpg_bytes in results_by_start[s_idx]:
+        for w_pt, h_pt, jpg_bytes, src_idx in results_by_start[s_idx]:
             page = out.new_page(width=w_pt, height=h_pt)
             page.insert_image(pymupdf.Rect(0, 0, w_pt, h_pt), stream=jpg_bytes)
+            if prev_src_idx is not None and src_idx == prev_src_idx:
+                spread_pairs.append([out_i - 1, out_i])
+                prev_src_idx = None
+            else:
+                prev_src_idx = src_idx
+            out_i += 1
+    out.set_metadata({"keywords": "spread_pairs=" + json.dumps(spread_pairs)})
     out.save(output_pdf_path, garbage=3, deflate=True)
     total_pages = len(out)
     out.close()
@@ -1178,16 +1188,22 @@ def _apply_page_rotations_to_pdf(
     split_pdf_path: str,
     fix_rotations: Dict[int, int],
     scan_mode: bool = False,
+    swap_pairs: Optional[List[Tuple[int, int]]] = None,
 ) -> None:
     """
     Physically rotate upside-down / sideways pages (90/180/270° CW) in split_pdf_path,
-    re-normalize them onto the book's exact uniform canvas size, and save atomically.
+    optionally swap left/right halves of 180°-inverted 2-page spreads,
+    re-normalize rotated pages onto the book's exact uniform canvas size, and save atomically.
     """
     import cv2
 
-    if not fix_rotations:
+    swap_list = list(swap_pairs or [])
+    if not fix_rotations and not swap_list:
         return
-    print(f"🔄 회전 페이지 자동 교정 중: {len(fix_rotations)}페이지 ({sorted(p + 1 for p in fix_rotations.keys())})")
+    if fix_rotations:
+        print(f"🔄 회전 페이지 자동 교정 중: {len(fix_rotations)}페이지 ({sorted(p + 1 for p in fix_rotations.keys())})")
+    if swap_list:
+        print(f"🔀 180° 뒤집힌 양면 좌우 순서 교정: {[(a + 1, b + 1) for a, b in swap_list]}")
     rot_map = {
         90: cv2.ROTATE_90_CLOCKWISE,
         180: cv2.ROTATE_180,
@@ -1196,30 +1212,39 @@ def _apply_page_rotations_to_pdf(
     doc = pymupdf.open(split_pdf_path)
     out_doc = pymupdf.open()
     try:
+        n_pages = len(doc)
+        meta_kw = (doc.metadata or {}).get("keywords") or ""
+        page_order = list(range(n_pages))
+        for a, b in swap_list:
+            if 0 <= a < n_pages and 0 <= b < n_pages and a != b:
+                page_order[a], page_order[b] = page_order[b], page_order[a]
+
         ref_rect = doc[0].rect
         ref_w_pt, ref_h_pt = float(ref_rect.width), float(ref_rect.height)
         target_w = int(round(ref_w_pt * 150.0 / 72.0))
         target_h = int(round(ref_h_pt * 150.0 / 72.0))
 
-        for p_idx in range(len(doc)):
-            if p_idx not in fix_rotations:
-                out_doc.insert_pdf(doc, from_page=p_idx, to_page=p_idx)
+        for out_pos, src_idx in enumerate(page_order):
+            if src_idx not in fix_rotations:
+                out_doc.insert_pdf(doc, from_page=src_idx, to_page=src_idx)
                 continue
-            deg = int(fix_rotations[p_idx]) % 360
-            page = doc[p_idx]
+            deg = int(fix_rotations[src_idx]) % 360
+            page = doc[src_idx]
             pix = page.get_pixmap(dpi=150, colorspace=pymupdf.csRGB, alpha=False)
             rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
             del pix
             if deg in rot_map:
                 rgb = cv2.rotate(rgb, rot_map[deg])
             rgb = _deskew_rgb_gentle(rgb)
-            rgb = _normalize_page_canvas(rgb, target_w, target_h, is_cover=(p_idx == 0))
+            rgb = _normalize_page_canvas(rgb, target_w, target_h, is_cover=(out_pos == 0))
             _, _, img_bytes = _encode_rgb_compact_page(
-                rgb, is_cover=(p_idx == 0), scan_mode=scan_mode, jpeg_quality=76
+                rgb, is_cover=(out_pos == 0), scan_mode=scan_mode, jpeg_quality=76
             )
             np_page = out_doc.new_page(width=ref_w_pt, height=ref_h_pt)
             np_page.insert_image(pymupdf.Rect(0, 0, ref_w_pt, ref_h_pt), stream=img_bytes)
 
+        if meta_kw:
+            out_doc.set_metadata({"keywords": meta_kw})
         tmp_path = f"{split_pdf_path}.rot.tmp"
         out_doc.save(tmp_path, garbage=3, deflate=True)
     finally:
@@ -1227,7 +1252,7 @@ def _apply_page_rotations_to_pdf(
         doc.close()
         pymupdf.TOOLS.store_shrink(100)
     os.replace(tmp_path, split_pdf_path)
-    print(f"✅ 회전 교정 완료: {len(fix_rotations)}페이지 똑바로 정렬됨!")
+    print(f"✅ 회전·순서 교정 완료: 회전 {len(fix_rotations)}쪽, 순서 스왑 {len(swap_list)}쌍!")
 
 
 def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[int, int, int, float]:
@@ -1266,8 +1291,9 @@ def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[
             q0, conf0, chars0 = _score_ocr_orientation(best_out)
             best_q = q0
 
-            # Only test rotations when the 0° OCR looks suspicious (upside-down / sideways / sparse)
-            if conf0 < 0.84 or q0 < 0.55 or chars0 < 20:
+            # Only test rotations when the 0° OCR genuinely failed (almost no readable Hangul/text)
+            # Never flip pages that already read cleanly at 0°!
+            if (conf0 < 0.65 and chars0 < 40) or (q0 < 0.35 and chars0 < 25):
                 best_conf = conf0
                 for deg, code in (
                     (180, cv2.ROTATE_180),
@@ -1275,9 +1301,9 @@ def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[
                     (90, cv2.ROTATE_90_CLOCKWISE),
                 ):
                     rot_bgr = np.ascontiguousarray(cv2.rotate(bgr, code))
-                    rot_out = _WORKER_OCR_ENGINE(rot_bgr)
+                    rot_out = _WORKER_OCR_ENGINE(rot_bgr, use_cls=False)
                     rq, rconf, rchars = _score_ocr_orientation(rot_out)
-                    if rq > best_q + 0.12 and rconf >= 0.78:
+                    if rq > best_q + 0.25 and rconf >= 0.82 and rchars >= max(30, chars0 * 2):
                         best_q = rq
                         best_conf = rconf
                         best_out = rot_out
@@ -1463,6 +1489,45 @@ def run_rapidocr_parallel(
                 pass
 
     if missing and all_fix_rotations:
+        # Detect 180°-inverted 2-page spreads so left/right halves are swapped back to true reading order
+        spread_pairs: List[Tuple[int, int]] = []
+        try:
+            meta_doc = pymupdf.open(split_pdf_path)
+            kw = (meta_doc.metadata or {}).get("keywords") or ""
+            meta_doc.close()
+            if "spread_pairs=" in kw:
+                raw_json = kw.split("spread_pairs=", 1)[1].strip()
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, list):
+                    spread_pairs = [(int(pair[0]), int(pair[1])) for pair in parsed if len(pair) == 2]
+        except Exception:
+            spread_pairs = []
+
+        if not spread_pairs:
+            # Fallback for older split PDFs without spread_pairs metadata: greedy adjacent 180° pairs
+            rot180 = sorted(p for p, deg in all_fix_rotations.items() if deg == 180)
+            i = 0
+            while i + 1 < len(rot180):
+                if rot180[i + 1] == rot180[i] + 1:
+                    spread_pairs.append((rot180[i], rot180[i + 1]))
+                    i += 2
+                else:
+                    i += 1
+
+        swap_pairs = [
+            (a, b)
+            for a, b in spread_pairs
+            if all_fix_rotations.get(a) == 180 and all_fix_rotations.get(b) == 180
+        ]
+        for a, b in swap_pairs:
+            if 0 <= a < len(all_per_page_md) and 0 <= b < len(all_per_page_md):
+                all_per_page_md[a], all_per_page_md[b] = all_per_page_md[b], all_per_page_md[a]
+            for hm in all_headings_meta:
+                if hm.get("page_num") == a + 1:
+                    hm["page_num"] = b + 1
+                elif hm.get("page_num") == b + 1:
+                    hm["page_num"] = a + 1
+
         if progress_cb:
             progress_cb({
                 "stage": "ocr",
@@ -1470,9 +1535,13 @@ def run_rapidocr_parallel(
                 "done": total_pages,
                 "total": total_pages,
                 "speed": 0.0,
-                "message": f"회전 페이지 {len(all_fix_rotations)}장 정방향 교정 중...",
+                "message": f"회전 페이지 {len(all_fix_rotations)}장 정방향 교정 중"
+                + (f" (양면 {len(swap_pairs)}쌍 좌우 순서 교정)" if swap_pairs else "")
+                + "...",
             })
-        _apply_page_rotations_to_pdf(split_pdf_path, all_fix_rotations, scan_mode=scan_mode)
+        _apply_page_rotations_to_pdf(
+            split_pdf_path, all_fix_rotations, scan_mode=scan_mode, swap_pairs=swap_pairs
+        )
 
     return all_per_page_md, all_headings_meta
 
