@@ -301,12 +301,100 @@ def _encode_rgb_compact_jpeg(rgb: np.ndarray, jpeg_quality: int = 78) -> Tuple[i
     return w, h, buf.tobytes()
 
 
+def _encode_rgb_compact_page(
+    rgb: np.ndarray,
+    is_cover: bool = False,
+    scan_mode: bool = False,
+    jpeg_quality: int = 76,
+) -> Tuple[int, int, bytes]:
+    """
+    Encode an HxWx3 RGB uint8 page image into a crisp, ultra-compact PDF image stream:
+      - Covers: preserved RGB JPEG (Q78, gentle unsharp in scan_mode)
+      - Color pages: preserved RGB JPEG (Q74, gentle unsharp in scan_mode)
+      - B&W photo / shaded-box pages: Grayscale JPEG (Q72, unsharp)
+      - Pure text / line-art pages: 2-stage unsharp mask + white-background levels stretch +
+        1.5x supersampled 1-bit CCITT Group 4 TIFF (losslessly embedded by PyMuPDF)
+    """
+    import cv2
+
+    h, w = rgb.shape[:2]
+
+    def _mild_unsharp(img: np.ndarray, alpha: float = 1.35, sigma: float = 1.0) -> np.ndarray:
+        blur = cv2.GaussianBlur(img, (0, 0), sigmaX=sigma)
+        return cv2.addWeighted(img, alpha, blur, 1.0 - alpha, 0)
+
+    def _enc_rgb_jpg(img_rgb: np.ndarray, q: int) -> Tuple[int, int, bytes]:
+        bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(q)])
+        if not ok:
+            raise RuntimeError("JPEG 인코딩 실패")
+        return w, h, buf.tobytes()
+
+    if is_cover:
+        out_rgb = _mild_unsharp(rgb, alpha=1.25, sigma=1.0) if scan_mode else rgb
+        return _enc_rgb_jpg(out_rgb, 78)
+
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    vivid_ratio = float(((hsv[:, :, 1] > 48) & (hsv[:, :, 2] > 50)).mean())
+    if vivid_ratio > 0.025:
+        out_rgb = _mild_unsharp(rgb, alpha=1.35, sigma=1.0) if scan_mode else rgb
+        return _enc_rgb_jpg(out_rgb, 74)
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    ds_w, ds_h = max(32, w // 8), max(32, h // 8)
+    g_small = cv2.resize(gray, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+    bg_small = cv2.GaussianBlur(
+        cv2.morphologyEx(g_small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))),
+        (0, 0),
+        sigmaX=6.0,
+    )
+    bg_full = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    norm = np.clip((gray.astype(np.float32) / np.maximum(bg_full.astype(np.float32), 20.0)) * 252.0, 0, 255).astype(np.uint8)
+
+    mid_mask = ((norm > 75) & (norm < 218)).astype(np.uint8)
+    eroded = cv2.erode(mid_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    shaded_ratio = float(eroded.mean())
+    if shaded_ratio > 0.015:
+        out_g = _mild_unsharp(norm, alpha=1.35, sigma=1.0)
+        ok, buf = cv2.imencode(".jpg", out_g, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+        if not ok:
+            raise RuntimeError("JPEG 인코딩 실패")
+        return w, h, buf.tobytes()
+
+    if scan_mode:
+        b1 = cv2.GaussianBlur(norm, (0, 0), sigmaX=0.9)
+        u1 = cv2.addWeighted(norm, 1.65, b1, -0.65, 0)
+        b2 = cv2.GaussianBlur(u1, (0, 0), sigmaX=1.8)
+        sharp = cv2.addWeighted(u1, 1.35, b2, -0.35, 0)
+    else:
+        b1 = cv2.GaussianBlur(norm, (0, 0), sigmaX=0.8)
+        sharp = cv2.addWeighted(norm, 1.35, b1, -0.35, 0)
+
+    stretched = np.clip((sharp.astype(np.float32) - 45.0) * (255.0 / (224.0 - 45.0)), 0, 255).astype(np.uint8)
+
+    longest = max(w, h)
+    if longest < 2200:
+        scale = min(1.5, 2250.0 / float(max(1, longest)))
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        up = cv2.resize(stretched, (nw, nh), interpolation=cv2.INTER_CUBIC)
+    else:
+        up = stretched
+
+    bw = (up > 175).astype(np.uint8) * 255
+    buf = io.BytesIO()
+    Image.fromarray(bw, mode="L").convert("1", dither=Image.Dither.NONE).save(
+        buf, format="TIFF", compression="group4"
+    )
+    return up.shape[1], up.shape[0], buf.getvalue()
+
+
 def _split_slice_worker(
-    args: Tuple[str, int, int, str, float, bool, int, int, int, int, int, bool]
+    args: Tuple[str, int, int, str, float, bool, int, int, int, int, int, bool, bool]
 ) -> Tuple[int, List[Tuple[float, float, bytes]], int]:
     """
     Top-level worker for Windows spawn: split a page range into uniform-size, deskewed,
-    margin-centered single-page JPEGs (fixing 90° outlier spreads automatically).
+    margin-centered single-page JPEGs/CCITT-G4 TIFFs (fixing 90° outlier spreads automatically).
     """
     import cv2
 
@@ -323,6 +411,7 @@ def _split_slice_worker(
         target_w,
         target_h,
         majority_landscape,
+        scan_mode,
     ) = args
     doc = pymupdf.open(input_pdf_path)
     base_zoom = render_dpi / 72.0
@@ -335,8 +424,10 @@ def _split_slice_worker(
     def _finalize_half(rgb_arr: np.ndarray, is_cover: bool) -> Tuple[float, float, bytes]:
         deskewed = rgb_arr if is_cover else _deskew_rgb_gentle(rgb_arr)
         normed = _normalize_page_canvas(deskewed, target_w, target_h, is_cover=is_cover)
-        _, _, jpg_bytes = _encode_rgb_compact_jpeg(normed, jpeg_quality=jpeg_quality)
-        return (out_w_pt, out_h_pt, jpg_bytes)
+        _, _, img_bytes = _encode_rgb_compact_page(
+            normed, is_cover=is_cover, scan_mode=scan_mode, jpeg_quality=jpeg_quality
+        )
+        return (out_w_pt, out_h_pt, img_bytes)
 
     try:
         for idx in range(start_idx, end_idx):
@@ -446,6 +537,7 @@ def split_spread_pdf_parallel(
     jpeg_quality: int = 78,
     max_side_px: int = 1600,
     workers: int = 8,
+    scan_mode: bool = False,
     progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[str, int]:
     """Split a captured 2-page-spread PDF into uniform-size, deskewed, centered single pages."""
@@ -505,6 +597,7 @@ def split_spread_pdf_parallel(
             target_w,
             target_h,
             majority_landscape,
+            scan_mode,
         )
         for s in range(0, total_src, slice_size)
     ]
@@ -633,6 +726,11 @@ def _enhance_camera_scan(bgr: np.ndarray) -> np.ndarray:
       3. Mild unsharp mask for crisper Korean Hangul strokes
     """
     import cv2
+
+    # Fast-skip pages already whitened & sharpened/binarized during Stage 1
+    g_chk = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    if float((g_chk > 245).mean()) > 0.72 and float((g_chk < 30).mean()) > 0.01:
+        return np.ascontiguousarray(bgr)
 
     h, w = bgr.shape[:2]
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
@@ -1051,7 +1149,11 @@ def _score_ocr_orientation(out: Any) -> Tuple[float, float, int]:
     return q, mean_conf, len(full)
 
 
-def _apply_page_rotations_to_pdf(split_pdf_path: str, fix_rotations: Dict[int, int]) -> None:
+def _apply_page_rotations_to_pdf(
+    split_pdf_path: str,
+    fix_rotations: Dict[int, int],
+    scan_mode: bool = False,
+) -> None:
     """
     Physically rotate upside-down / sideways pages (90/180/270° CW) in split_pdf_path,
     re-normalize them onto the book's exact uniform canvas size, and save atomically.
@@ -1087,9 +1189,11 @@ def _apply_page_rotations_to_pdf(split_pdf_path: str, fix_rotations: Dict[int, i
                 rgb = cv2.rotate(rgb, rot_map[deg])
             rgb = _deskew_rgb_gentle(rgb)
             rgb = _normalize_page_canvas(rgb, target_w, target_h, is_cover=(p_idx == 0))
-            _, _, jpg_bytes = _encode_rgb_compact_jpeg(rgb, jpeg_quality=78)
+            _, _, img_bytes = _encode_rgb_compact_page(
+                rgb, is_cover=(p_idx == 0), scan_mode=scan_mode, jpeg_quality=76
+            )
             np_page = out_doc.new_page(width=ref_w_pt, height=ref_h_pt)
-            np_page.insert_image(pymupdf.Rect(0, 0, ref_w_pt, ref_h_pt), stream=jpg_bytes)
+            np_page.insert_image(pymupdf.Rect(0, 0, ref_w_pt, ref_h_pt), stream=img_bytes)
 
         tmp_path = f"{split_pdf_path}.rot.tmp"
         out_doc.save(tmp_path, garbage=3, deflate=True)
@@ -1343,7 +1447,7 @@ def run_rapidocr_parallel(
                 "speed": 0.0,
                 "message": f"회전 페이지 {len(all_fix_rotations)}장 정방향 교정 중...",
             })
-        _apply_page_rotations_to_pdf(split_pdf_path, all_fix_rotations)
+        _apply_page_rotations_to_pdf(split_pdf_path, all_fix_rotations, scan_mode=scan_mode)
 
     return all_per_page_md, all_headings_meta
 
@@ -3374,6 +3478,7 @@ def process_book(
             render_dpi=effective_dpi,
             max_side_px=2000 if scan_mode else 1600,
             workers=workers,
+            scan_mode=scan_mode,
             progress_cb=progress_cb,
         )
 
