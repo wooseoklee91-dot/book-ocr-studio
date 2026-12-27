@@ -90,13 +90,52 @@ def _is_blank_page(gray: np.ndarray, ink_delta: float = 18.0, min_ink_ratio: flo
     return ink_ratio < min_ink_ratio
 
 
-def _split_slice_worker(args: Tuple[str, int, int, str, float, bool, int, int]) -> Tuple[int, List[Tuple[float, float, bytes]], int]:
-    """Top-level worker for Windows spawn: split a page range into compact single-page JPEGs."""
-    input_pdf_path, start_idx, end_idx, split_mode, aspect_threshold, skip_blank, render_dpi, jpeg_quality = args
+def _encode_compact_page_jpeg(pix: pymupdf.Pixmap, jpeg_quality: int = 78) -> Tuple[int, int, bytes]:
+    """
+    Encode a rendered RGB pixmap into a compact JPEG.
+    Automatically converts monochrome/text-only pages to grayscale (keeping covers/color pages RGB).
+    """
+    w, h = pix.width, pix.height
+    is_mono = False
+    if pix.n >= 3:
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(h, w, pix.n)
+        sub = arr[::4, ::4, :3].astype(np.int16)
+        diff = np.maximum(np.abs(sub[:, :, 0] - sub[:, :, 1]), np.abs(sub[:, :, 1] - sub[:, :, 2]))
+        if float(np.percentile(diff, 99.0)) < 14.0:
+            is_mono = True
+
+    if is_mono:
+        g_pix = pymupdf.Pixmap(pymupdf.csGRAY, pix)
+        jpg_bytes = g_pix.tobytes("jpeg", jpg_quality=jpeg_quality)
+        del g_pix
+    else:
+        jpg_bytes = pix.tobytes("jpeg", jpg_quality=jpeg_quality)
+    return w, h, jpg_bytes
+
+
+def _get_page_native_zoom_cap(page: pymupdf.Page, pw: float, ph: float) -> float:
+    """
+    If a PDF page wraps a single raster image with no native text (e.g. Chrome screenshot PDF where
+    1px == 1pt at 72 DPI), return the exact native pixel ratio so we NEVER upscale it.
+    """
+    try:
+        if page.get_text("text").strip():
+            return 100.0
+        imgs = page.get_images(full=True)
+        if len(imgs) == 1:
+            img_w, img_h = float(imgs[0][2]), float(imgs[0][3])
+            if img_w > 0 and img_h > 0:
+                return max(img_w / max(1.0, pw), img_h / max(1.0, ph))
+    except Exception:
+        pass
+    return 100.0
+
+
+def _split_slice_worker(args: Tuple[str, int, int, str, float, bool, int, int, int]) -> Tuple[int, List[Tuple[float, float, bytes]], int]:
+    """Top-level worker for Windows spawn: split a page range into compact single-page JPEGs (no upscaling)."""
+    input_pdf_path, start_idx, end_idx, split_mode, aspect_threshold, skip_blank, render_dpi, jpeg_quality, max_side_px = args
     doc = pymupdf.open(input_pdf_path)
-    zoom = render_dpi / 72.0
-    mat = pymupdf.Matrix(zoom, zoom)
-    gutter_mat = pymupdf.Matrix(40.0 / 72.0, 40.0 / 72.0)
+    base_zoom = render_dpi / 72.0
 
     pages_out: List[Tuple[float, float, bytes]] = []
     dropped_blanks = 0
@@ -107,6 +146,10 @@ def _split_slice_worker(args: Tuple[str, int, int, str, float, bool, int, int]) 
             rect = page.rect
             pw, ph = rect.width, rect.height
             aspect = pw / max(1.0, ph)
+
+            native_cap = _get_page_native_zoom_cap(page, pw, ph)
+            g_zoom = min(40.0 / 72.0, 480.0 / max(1.0, max(pw, ph)))
+            gutter_mat = pymupdf.Matrix(g_zoom, g_zoom)
 
             should_split = (
                 split_mode == "always"
@@ -122,12 +165,14 @@ def _split_slice_worker(args: Tuple[str, int, int, str, float, bool, int, int]) 
                     if blank:
                         dropped_blanks += 1
                         continue
-                pix = page.get_pixmap(matrix=mat, colorspace=pymupdf.csRGB, alpha=False)
-                pages_out.append((pw, ph, pix.tobytes("jpeg", jpg_quality=jpeg_quality)))
+                zoom = min(base_zoom, native_cap, max_side_px / max(1.0, max(pw, ph)))
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False)
+                px_w, px_h, jpg_bytes = _encode_compact_page_jpeg(pix, jpeg_quality=jpeg_quality)
                 del pix
+                pages_out.append((px_w * 72.0 / 150.0, px_h * 72.0 / 150.0, jpg_bytes))
                 continue
 
-            # 40 DPI gutter & blank check
+            # Low-res gutter & blank check (capped to <=480px wide)
             g_pix = page.get_pixmap(matrix=gutter_mat, colorspace=pymupdf.csGRAY, alpha=False)
             g_arr = np.frombuffer(g_pix.samples, dtype=np.uint8).reshape(g_pix.height, g_pix.width)
             gx_small = _find_gutter_x(g_arr)
@@ -152,9 +197,11 @@ def _split_slice_worker(args: Tuple[str, int, int, str, float, bool, int, int]) 
                 halves.append(pymupdf.Rect(gutter_pt, rect.y0, rect.x1, rect.y1))
 
             for clip in halves:
-                pix = page.get_pixmap(matrix=mat, clip=clip, colorspace=pymupdf.csRGB, alpha=False)
-                pages_out.append((clip.width, clip.height, pix.tobytes("jpeg", jpg_quality=jpeg_quality)))
+                zoom = min(base_zoom, native_cap, max_side_px / max(1.0, max(clip.width, clip.height)))
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, colorspace=pymupdf.csRGB, alpha=False)
+                px_w, px_h, jpg_bytes = _encode_compact_page_jpeg(pix, jpeg_quality=jpeg_quality)
                 del pix
+                pages_out.append((px_w * 72.0 / 150.0, px_h * 72.0 / 150.0, jpg_bytes))
     finally:
         doc.close()
         pymupdf.TOOLS.store_shrink(100)
@@ -169,11 +216,12 @@ def split_spread_pdf_parallel(
     aspect_threshold: float = 1.22,
     skip_blank: bool = True,
     render_dpi: int = 160,
-    jpeg_quality: int = 88,
+    jpeg_quality: int = 78,
+    max_side_px: int = 1600,
     workers: int = 8,
     progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[str, int]:
-    """Split a captured 2-page-spread PDF into clean single pages in parallel across CPU cores."""
+    """Split a captured 2-page-spread PDF into compact single pages in parallel across CPU cores."""
     t0 = time.time()
     src = pymupdf.open(input_pdf_path)
     total_src = len(src)
@@ -191,6 +239,7 @@ def split_spread_pdf_parallel(
             skip_blank,
             render_dpi,
             jpeg_quality,
+            max_side_px,
         )
         for s in range(0, total_src, slice_size)
     ]
@@ -710,8 +759,8 @@ def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[
     global _WORKER_OCR_ENGINE
 
     t0 = time.time()
-    zoom = render_dpi / 72.0
-    mat = pymupdf.Matrix(zoom, zoom)
+    base_zoom = render_dpi / 72.0
+    max_ocr_side = 2000 if scan_mode else 1600
     doc = pymupdf.open(split_pdf_path)
 
     per_page_md: List[str] = []
@@ -719,7 +768,10 @@ def _ocr_chunk_worker(args: Tuple[str, int, int, int, int, str, bool]) -> Tuple[
 
     try:
         for local_idx, p_idx in enumerate(range(start_p, end_p)):
-            pix = doc[p_idx].get_pixmap(matrix=mat, colorspace=pymupdf.csRGB, alpha=False)
+            page = doc[p_idx]
+            rect = page.rect
+            eff_zoom = min(base_zoom, max_ocr_side / max(1.0, max(rect.width, rect.height)))
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(eff_zoom, eff_zoom), colorspace=pymupdf.csRGB, alpha=False)
             # RapidOCR (OpenCV) expects BGR uint8 HxWx3 contiguous array
             rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
             bgr = np.ascontiguousarray(rgb[:, :, ::-1])
@@ -2926,6 +2978,7 @@ def process_book(
             split_mode=split_mode,
             skip_blank=skip_blank,
             render_dpi=effective_dpi,
+            max_side_px=2000 if scan_mode else 1600,
             workers=workers,
             progress_cb=progress_cb,
         )
