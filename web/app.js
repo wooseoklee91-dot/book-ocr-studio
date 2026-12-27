@@ -35,7 +35,7 @@ function applyScanMode(isScan) {
     $('sidebarDropSub').textContent = '크롬 캡처 *_image.pdf · 여러 권 가능';
     $('heroDropBadge').textContent = 'PDF';
     $('heroDropTitle').textContent = '여기에 *_image.pdf 파일을 끌어다 놓으세요';
-    $('heroDropSub').innerHTML = '또는 클릭해서 파일 선택 · 크롬 확장에서 <em>[로컬 Studio로 보내기]</em>로 바로 전송 가능';
+    $('heroDropSub').innerHTML = '또는 클릭해서 파일 선택 · 크롬 확장에서 <em>[Book OCR Studio로 바로 변환]</em> 클릭';
   }
 }
 
