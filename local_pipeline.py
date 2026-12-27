@@ -195,10 +195,42 @@ def _normalize_page_canvas(
     ink[-pad_e_y:, :] = 0
     ink[:, :pad_e_x] = 0
     ink[:, -pad_e_x:] = 0
+
+    # Erase small isolated viewer icons / mouse cursors (↖, ⇔, bookmark icon) in outer margins
+    raw_ink_mask = (norm_g < 220).astype(np.uint8)
+    raw_ink_mask[:pad_e_y, :] = 0
+    raw_ink_mask[-pad_e_y:, :] = 0
+    raw_ink_mask[:, :pad_e_x] = 0
+    raw_ink_mask[:, -pad_e_x:] = 0
     ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), dtype=np.uint8))
 
-    row_cnt = ink.sum(axis=1)
     col_cnt = ink.sum(axis=0)
+    dense_cols = np.where(col_cnt >= max(16, int(wh * 0.018)))[0]
+    if len(dense_cols) >= 20:
+        main_x0, main_x1 = int(dense_cols[0]), int(dense_cols[-1])
+        n_cc, _, cc_stats, _ = cv2.connectedComponentsWithStats(raw_ink_mask)
+        work_rgb_clean = None
+        for k in range(1, n_cc):
+            cx = int(cc_stats[k, cv2.CC_STAT_LEFT])
+            cy = int(cc_stats[k, cv2.CC_STAT_TOP])
+            ccw = int(cc_stats[k, cv2.CC_STAT_WIDTH])
+            cch = int(cc_stats[k, cv2.CC_STAT_HEIGHT])
+            area = int(cc_stats[k, cv2.CC_STAT_AREA])
+            if ccw <= 56 and cch <= 56 and area <= 1600:
+                if (cx + ccw < main_x0 - 10) or (cx > main_x1 + 10):
+                    if work_rgb_clean is None:
+                        work_rgb_clean = work_rgb.copy()
+                    ex0 = max(0, cx - 3)
+                    ey0 = max(0, cy - 3)
+                    ex1 = min(ww, cx + ccw + 3)
+                    ey1 = min(wh, cy + cch + 3)
+                    work_rgb_clean[ey0:ey1, ex0:ex1] = 255
+                    ink[ey0:ey1, ex0:ex1] = 0
+        if work_rgb_clean is not None:
+            work_rgb = work_rgb_clean
+            col_cnt = ink.sum(axis=0)
+
+    row_cnt = ink.sum(axis=1)
     r_thresh = max(3, int(ww * 0.002))
     c_thresh = max(3, int(wh * 0.002))
     active_rows = np.where(row_cnt >= r_thresh)[0]
@@ -333,6 +365,11 @@ def _encode_rgb_compact_page(
     if is_cover:
         out_rgb = _mild_unsharp(rgb, alpha=1.25, sigma=1.0) if scan_mode else rgb
         return _enc_rgb_jpg(out_rgb, 78)
+
+    # Preserve dark-background pages (e.g. epigraph cards, dark photos) without white-paper division
+    _g_dark = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    if float(_g_dark.mean()) < 120.0 or float((_g_dark < 95).mean()) > 0.25:
+        return _enc_rgb_jpg(rgb, 78)
 
     # Per-channel illumination / white-balance normalization separates warm paper tint from real color ink
     ds_w, ds_h = max(32, w // 8), max(32, h // 8)
@@ -2606,6 +2643,16 @@ def _join_korean_seam(prev_text: str, next_text: str, kiwi=None) -> str:
     return f"{prev_text} {next_text}"
 
 
+_INLINE_HANJA_ASCII_NOISE_RE = re.compile(
+    r"(?<=[가-힣])[A-Za-z](?=[가-힣])(?!(?:형|급|선|열|군|조|팀|동|호|층|관|반|석|안|측))"
+)
+
+
+def _clean_inline_hanja_ascii_noise(text: str) -> str:
+    """Remove isolated single Latin letters misread from inline Hanja between Hangul chars."""
+    return _INLINE_HANJA_ASCII_NOISE_RE.sub("", text)
+
+
 def _is_structural_md_line(line: str) -> bool:
     return bool(re.match(r"^(#{1,6}\s|>\s?|[-*+]\s|\d+[.)]\s|\||!\[|```|~~~)", line.lstrip()))
 
@@ -2743,6 +2790,7 @@ def clean_korean_markdown(
     for kind, text in merged_blocks:
         if kind == "para":
             text = _repair_broken_korean_words(text, kiwi=kiwi, pair_cache=pair_cache)
+            text = _clean_inline_hanja_ascii_noise(text)
             if kiwi is not None:
                 try:
                     text = kiwi.space(text, reset_whitespace=False)
