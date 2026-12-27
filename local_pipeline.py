@@ -2776,7 +2776,8 @@ def build_epub_from_markdown(
       line-height: 1.75;
       word-break: keep-all;
       overflow-wrap: break-word;
-      margin: 0.8em 5%;
+      margin: 0;
+      padding: 0;
     }
     h1, h2, h3 {
       line-height: 1.35;
@@ -2834,26 +2835,31 @@ def build_epub_from_markdown(
     )
     book.add_item(style_item)
 
-    has_h1 = bool(re.search(r"^#\s+", clean_md, flags=re.MULTILINE))
-    split_pattern = r"(?=^#\s+)" if has_h1 else r"(?=^##\s+)"
-    raw_sections = [s.strip() for s in re.split(split_pattern, clean_md, flags=re.MULTILINE) if s.strip()]
+    has_h1_or_h2 = bool(re.search(r"^#{1,2}\s+", clean_md, flags=re.MULTILINE))
+    raw_sections = (
+        [s.strip() for s in re.split(r"(?=^#{1,2}\s+)", clean_md, flags=re.MULTILINE) if s.strip()]
+        if has_h1_or_h2
+        else [clean_md or "(텍스트 없음)"]
+    )
     if not raw_sections:
         raw_sections = [clean_md or "(텍스트 없음)"]
 
     chapters = []
-    toc_entries = []
+    toc_raw = []  # list of [epub.Link, children] or epub.Link
+    current_h1_group = None
 
     for i, sec in enumerate(raw_sections):
         first_line = sec.splitlines()[0].strip() if sec else ""
-        m_title = re.match(r"^#{1,3}\s+(.+)$", first_line)
-        chap_title = re.sub(r"[*_`]+", "", m_title.group(1)).strip() if m_title else (
+        m_title = re.match(r"^(#{1,3})\s+(.+)$", first_line)
+        sec_level = len(m_title.group(1)) if m_title else 0
+        chap_title = re.sub(r"[*_`]+", "", m_title.group(2)).strip() if m_title else (
             "서문 / 앞부분" if i == 0 else f"섹션 {i + 1}"
         )
 
         body_html = md_lib.markdown(sec, extensions=["tables", "fenced_code"])
         chap_file = f"chap_{i + 1:03d}.xhtml"
 
-        sub_groups = []  # [(h2_link, [h3_link, ...]), ...] or [h3_link, ...]
+        sub_groups = []  # [(h2_link, [h3_link, ...]), ...] or h3_link
         sub_counter = 0
 
         def _inject_sub_id(match):
@@ -2861,6 +2867,9 @@ def build_epub_from_markdown(
             tag = match.group(1).lower()
             attrs = match.group(2) or ""
             inner_html = match.group(3)
+            # Only create sub-anchors for headings *below* the section's own split heading
+            if (sec_level == 1 and tag == "h2") or (sec_level == 2 and tag == "h2"):
+                return match.group(0)
             sub_counter += 1
             anchor_id = f"sub_{sub_counter}"
             plain_sub = html.unescape(re.sub(r"<[^>]+>", "", inner_html)).strip()
@@ -2899,7 +2908,26 @@ def build_epub_from_markdown(
         chapters.append(chap)
 
         chap_link = epub.Link(chap_file, chap_title, f"chap_{i + 1}")
-        toc_entries.append((chap_link, sub_links) if sub_links else chap_link)
+        if sec_level == 1:
+            current_h1_group = [chap_link, list(sub_links)]
+            toc_raw.append(current_h1_group)
+        elif sec_level == 2:
+            node = (chap_link, sub_links) if sub_links else chap_link
+            if current_h1_group is not None:
+                current_h1_group[1].append(node)
+            else:
+                toc_raw.append(node)
+        else:
+            current_h1_group = None
+            toc_raw.append((chap_link, sub_links) if sub_links else chap_link)
+
+    toc_entries = []
+    for entry in toc_raw:
+        if isinstance(entry, list):
+            lnk, children = entry
+            toc_entries.append((lnk, children) if children else lnk)
+        else:
+            toc_entries.append(entry)
 
     book.toc = tuple(toc_entries)
     book.add_item(epub.EpubNcx())
