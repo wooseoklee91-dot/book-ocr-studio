@@ -2643,14 +2643,45 @@ def _join_korean_seam(prev_text: str, next_text: str, kiwi=None) -> str:
     return f"{prev_text} {next_text}"
 
 
+_CJK_HANJA_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+")
+_EMPTY_PARENS_RE = re.compile(r"\(\s*\)")
 _INLINE_HANJA_ASCII_NOISE_RE = re.compile(
     r"(?<=[가-힣])[A-Za-z](?=[가-힣])(?!(?:형|급|선|열|군|조|팀|동|호|층|관|반|석|안|측))"
 )
+_INLINE_SHORT_ASCII_PARTICLE_RE = re.compile(
+    r"(?<=[가-힣])\s+([A-Za-z]{1,2})(?=(?:이|가|은|는|을|를|의|에|로|으로|와|과|도|만|에서|이다|이기|이라))"
+)
+_LEADING_SHORT_ASCII_NOISE_RE = re.compile(r"^((?:[A-Za-z]{1,2}\s+){1,2})(?=[가-힣])")
+_KEEP_SHORT_ACRONYMS = {
+    "AI", "IT", "PC", "TV", "OS", "UI", "UX", "IP", "ID", "OK", "VS", "CD",
+    "PD", "MD", "PR", "HR", "QA", "DB", "JS", "TS", "GO", "C", "R",
+    "I", "II", "III", "IV", "V", "VI",
+}
+_KEEP_ROMAN_NUMERALS = {"I", "II", "III", "IV", "V", "VI"}
 
 
 def _clean_inline_hanja_ascii_noise(text: str) -> str:
-    """Remove isolated single Latin letters misread from inline Hanja between Hangul chars."""
-    return _INLINE_HANJA_ASCII_NOISE_RE.sub("", text)
+    """Strip CJK Hanja characters (and empty parens) plus 1-2 letter Latin OCR noise from inline Hanja."""
+    text = _CJK_HANJA_RE.sub("", text)
+    text = _EMPTY_PARENS_RE.sub("", text)
+    text = _INLINE_HANJA_ASCII_NOISE_RE.sub("", text)
+
+    def _drop_particle_noise(m: re.Match) -> str:
+        tok = m.group(1)
+        if tok.upper() in _KEEP_SHORT_ACRONYMS or tok in _KEEP_SHORT_ACRONYMS:
+            return m.group(0)
+        return ""
+
+    text = _INLINE_SHORT_ASCII_PARTICLE_RE.sub(_drop_particle_noise, text)
+
+    m_lead = _LEADING_SHORT_ASCII_NOISE_RE.match(text)
+    if m_lead:
+        toks = m_lead.group(1).split()
+        is_roman = any(t.upper() in _KEEP_ROMAN_NUMERALS for t in toks)
+        is_single_acronym = len(toks) == 1 and toks[0].upper() in _KEEP_SHORT_ACRONYMS
+        if not is_roman and not is_single_acronym:
+            text = text[m_lead.end():]
+    return text
 
 
 def _is_structural_md_line(line: str) -> bool:
