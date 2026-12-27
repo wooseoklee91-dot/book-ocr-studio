@@ -52,6 +52,9 @@ async def add_private_network_header(request, call_next):
         return response
     response = await call_next(request)
     response.headers["Access-Control-Allow-Private-Network"] = "true"
+    path = request.url.path or ""
+    if path == "/" or path.endswith((".html", ".js", ".css")):
+        response.headers["Cache-Control"] = "no-store, must-revalidate"
     return response
 
 # In-memory job tracker guarded by a lock
