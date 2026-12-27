@@ -334,22 +334,47 @@ def _encode_rgb_compact_page(
         out_rgb = _mild_unsharp(rgb, alpha=1.25, sigma=1.0) if scan_mode else rgb
         return _enc_rgb_jpg(out_rgb, 78)
 
-    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    vivid_ratio = float(((hsv[:, :, 1] > 48) & (hsv[:, :, 2] > 50)).mean())
-    if vivid_ratio > 0.025:
-        out_rgb = _mild_unsharp(rgb, alpha=1.35, sigma=1.0) if scan_mode else rgb
-        return _enc_rgb_jpg(out_rgb, 74)
-
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    # Per-channel illumination / white-balance normalization separates warm paper tint from real color ink
     ds_w, ds_h = max(32, w // 8), max(32, h // 8)
-    g_small = cv2.resize(gray, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+    rgb_small = cv2.resize(rgb, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
     bg_small = cv2.GaussianBlur(
-        cv2.morphologyEx(g_small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))),
+        cv2.morphologyEx(rgb_small, cv2.MORPH_CLOSE, close_k),
         (0, 0),
         sigmaX=6.0,
     )
-    bg_full = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
-    norm = np.clip((gray.astype(np.float32) / np.maximum(bg_full.astype(np.float32), 20.0)) * 252.0, 0, 255).astype(np.uint8)
+    bg_rgb = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    wb_rgb = np.clip((rgb.astype(np.float32) / np.maximum(bg_rgb.astype(np.float32), 20.0)) * 252.0, 0, 255).astype(np.uint8)
+
+    chroma = wb_rgb.max(axis=2).astype(np.int16) - wb_rgb.min(axis=2).astype(np.int16)
+    min_ch = wb_rgb.min(axis=2)
+    color_mask = ((chroma > 28) & (min_ch < 220)).astype(np.uint8)
+    color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_OPEN, np.ones((2, 2), dtype=np.uint8))
+    color_ratio = float(color_mask.mean())
+
+    if color_ratio > 0.0010:
+        lab = cv2.cvtColor(wb_rgb, cv2.COLOR_RGB2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        if scan_mode:
+            b1 = cv2.GaussianBlur(l_ch, (0, 0), sigmaX=0.9)
+            u1 = cv2.addWeighted(l_ch, 1.55, b1, -0.55, 0)
+            b2 = cv2.GaussianBlur(u1, (0, 0), sigmaX=1.8)
+            l_sharp = cv2.addWeighted(u1, 1.25, b2, -0.25, 0)
+        else:
+            b1 = cv2.GaussianBlur(l_ch, (0, 0), sigmaX=0.8)
+            l_sharp = cv2.addWeighted(l_ch, 1.30, b1, -0.30, 0)
+
+        l_clean = np.clip((l_sharp.astype(np.float32) - 38.0) * (255.0 / (228.0 - 38.0)), 0, 255).astype(np.uint8)
+        white_bg = l_clean >= 246
+        a_ch[white_bg] = 128
+        b_ch[white_bg] = 128
+        bgr = cv2.cvtColor(cv2.merge([l_clean, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+        if not ok:
+            raise RuntimeError("JPEG 인코딩 실패")
+        return w, h, buf.tobytes()
+
+    norm = cv2.cvtColor(wb_rgb, cv2.COLOR_RGB2GRAY)
 
     mid_mask = ((norm > 75) & (norm < 218)).astype(np.uint8)
     eroded = cv2.erode(mid_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
