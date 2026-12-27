@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import local_pipeline as lp
+import pc_capture
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(SCRIPT_DIR, "web")
@@ -279,6 +280,20 @@ class ResumePayload(BaseModel):
     workers: int = 8
     chunk_pages: int = 20
     backend: str = "auto"
+    scan_mode: bool = False
+
+
+class PCCaptureStartPayload(BaseModel):
+    book_title: str = ""
+    target_mode: str = "active_window"
+    turn_mode: str = "right"
+    countdown_sec: int = 5
+    no_change_timeout_sec: float = 5.0
+    max_pages: int = 0
+    auto_ocr: bool = True
+    split_mode: str = "auto"
+    workers: int = 8
+    chunk_pages: int = 20
     scan_mode: bool = False
 
 
@@ -625,6 +640,44 @@ def api_delete_book(book_name: str) -> Dict[str, Any]:
     if os.path.isdir(bdir):
         shutil.rmtree(bdir, ignore_errors=True)
     return {"ok": True}
+
+
+@app.get("/api/pc-capture/status")
+def api_pc_capture_status() -> Dict[str, Any]:
+    return pc_capture.manager.get_status()
+
+
+@app.post("/api/pc-capture/start")
+def api_pc_capture_start(payload: PCCaptureStartPayload) -> Dict[str, Any]:
+    cpu_count = os.cpu_count() or 4
+    eff_workers = payload.workers if payload.workers > 0 else min(8, max(2, cpu_count // 2))
+
+    def _on_complete(book_name: str, input_pdf: str, page_count: int) -> None:
+        if payload.auto_ocr and page_count > 0:
+            _start_book_job(
+                book_name=book_name,
+                input_pdf_path=input_pdf,
+                split_mode=payload.split_mode,
+                workers=eff_workers,
+                chunk_pages=max(5, int(payload.chunk_pages or 20)),
+                backend="auto",
+                scan_mode=payload.scan_mode,
+            )
+
+    try:
+        status = pc_capture.manager.start(
+            output_root=OUTPUT_ROOT,
+            config=payload.model_dump(),
+            on_complete_cb=_on_complete if payload.auto_ocr else None,
+        )
+        return {"ok": True, "status": status}
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/api/pc-capture/stop")
+def api_pc_capture_stop() -> Dict[str, Any]:
+    return {"ok": True, "status": pc_capture.manager.stop()}
 
 
 @app.post("/api/git-pull")

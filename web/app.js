@@ -11,6 +11,8 @@ const state = {
   cpuThreads: 18,
   perfPreset: localStorage.getItem('book_ocr_perf_preset') || 'balanced',
   pollTimer: null,
+  pcPollTimer: null,
+  pcWasRunning: false,
   toastTimer: null,
 };
 
@@ -683,8 +685,134 @@ $('gitPullBtn').addEventListener('click', async () => {
   }
 });
 
+// PC Screen Auto-Capture Modal & Live Polling
+function openPcCapModal() {
+  $('pcCapModal').classList.remove('hidden');
+  pollPcCaptureStatus();
+}
+function closePcCapModal() {
+  $('pcCapModal').classList.add('hidden');
+}
+
+$('openPcCapBtn').addEventListener('click', openPcCapModal);
+$('heroPcCapBtn').addEventListener('click', openPcCapModal);
+$('closePcCapBtn').addEventListener('click', closePcCapModal);
+$('pcCapBackdrop').addEventListener('click', closePcCapModal);
+
+$('pcCountdown').addEventListener('input', () => {
+  const sec = Math.max(2, parseInt($('pcCountdown').value, 10) || 5);
+  $('startPcCapBtn').textContent = `● 캡처 시작 (${sec}초 후)`;
+});
+
+function renderPcCapStatus(st) {
+  if (!st) return;
+  const running = Boolean(st.running);
+  const modalOpen = !$('pcCapModal').classList.contains('hidden');
+  const box = $('pcCapStatusBox');
+  const showBox = running || st.phase === 'error' || st.phase === 'done';
+
+  box.classList.toggle('hidden', !showBox);
+  box.classList.remove('error', 'done');
+  if (st.phase === 'error') box.classList.add('error');
+  if (st.phase === 'done') box.classList.add('done');
+
+  if (st.phase === 'countdown') {
+    $('pcCapStatusTitle').textContent = `${st.countdown}초 후 캡처 시작!`;
+  } else if (st.phase === 'capturing') {
+    $('pcCapStatusTitle').textContent = `캡처 진행 중 · ${st.page_count || 0}페이지`;
+  } else if (st.phase === 'saving') {
+    $('pcCapStatusTitle').textContent = 'PDF로 저장하는 중...';
+  } else if (st.phase === 'done') {
+    $('pcCapStatusTitle').textContent = `완료 (${st.page_count || 0}페이지)`;
+  } else if (st.phase === 'error') {
+    $('pcCapStatusTitle').textContent = '캡처 중단됨';
+  } else {
+    $('pcCapStatusTitle').textContent = '대기 중';
+  }
+  $('pcCapStatusMsg').textContent = st.message || '';
+
+  $('startPcCapBtn').classList.toggle('hidden', running);
+  $('stopPcCapBtn').classList.toggle('hidden', !running);
+  $('pcCapBanner').classList.toggle('hidden', !running || modalOpen);
+  if (running) {
+    $('pcCapBannerText').textContent =
+      st.phase === 'countdown'
+        ? `PC 캡처 ${st.countdown}초 후 시작 — 대상 앱을 클릭하세요`
+        : `PC 캡처 중 · ${st.page_count || 0}장 (F9/Esc 중지)`;
+  }
+}
+
+async function pollPcCaptureStatus() {
+  clearTimeout(state.pcPollTimer);
+  try {
+    const st = await api('/api/pc-capture/status');
+    renderPcCapStatus(st);
+    if (state.pcWasRunning && !st.running) {
+      state.pcWasRunning = false;
+      await loadBooks();
+      if (st.phase === 'done' && st.book_name) {
+        showToast(st.message || 'PC 화면 캡처 완료!', 3800);
+        if (st.auto_ocr_started) {
+          closePcCapModal();
+        }
+        await selectBook(st.book_name, true);
+      } else if (st.phase === 'error') {
+        showToast(st.message || '캡처 오류', 4500);
+      }
+      return;
+    }
+    if (st.running) {
+      state.pcWasRunning = true;
+      state.pcPollTimer = setTimeout(pollPcCaptureStatus, 450);
+    }
+  } catch (_) {}
+}
+
+$('startPcCapBtn').addEventListener('click', async () => {
+  const perf = getPerfConfig();
+  const payload = {
+    book_title: $('pcBookTitle').value.trim(),
+    target_mode: $('pcTargetMode').value,
+    turn_mode: $('pcTurnMode').value,
+    countdown_sec: Math.max(2, parseInt($('pcCountdown').value, 10) || 5),
+    no_change_timeout_sec: Math.max(2, parseInt($('pcNoChange').value, 10) || 5),
+    max_pages: Math.max(0, parseInt($('pcMaxPages').value, 10) || 0),
+    auto_ocr: $('pcAutoOcr').checked,
+    split_mode: $('optSplitMode').value || 'auto',
+    workers: perf.workers,
+    chunk_pages: perf.chunk_pages,
+    scan_mode: state.scanMode,
+  };
+  try {
+    const res = await api('/api/pc-capture/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    state.pcWasRunning = true;
+    renderPcCapStatus(res.status);
+    closePcCapModal();
+    pollPcCaptureStatus();
+    showToast(`${payload.countdown_sec}초 후 캡처 시작! 전자책 창을 앞으로 놓으세요.`, 3500);
+  } catch (err) {
+    showToast(err.message, 3600);
+  }
+});
+
+async function stopPcCapture() {
+  try {
+    const res = await api('/api/pc-capture/stop', { method: 'POST' });
+    renderPcCapStatus(res.status);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+$('stopPcCapBtn').addEventListener('click', stopPcCapture);
+$('pcCapBannerStop').addEventListener('click', stopPcCapture);
+
 (async function init() {
   await Promise.all([loadHealth(), loadBooks()]);
+  pollPcCaptureStatus();
   const params = new URLSearchParams(location.search);
   const requested = params.get('book');
   if (requested) {

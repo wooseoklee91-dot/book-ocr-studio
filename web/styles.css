@@ -968,6 +968,93 @@ html, body {
   z-index: 200;
 }
 
+.pc-cap-trigger {
+  font-size: 12.5px;
+  padding: 9px 10px;
+}
+.hero-alt-row {
+  margin: -14px 0 22px;
+  display: flex;
+  justify-content: center;
+}
+.modal-pc {
+  width: min(540px, 95vw);
+}
+.pc-modal-body {
+  padding: 18px 20px 20px;
+}
+.pc-modal-body code {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-size: 11.5px;
+}
+.pc-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.pc-span-2 {
+  grid-column: span 2;
+}
+.pc-check {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pc-status-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(201, 100, 66, 0.35);
+}
+.pc-status-box.error {
+  background: var(--danger-soft);
+  border-color: rgba(185, 28, 28, 0.35);
+}
+.pc-status-box.done {
+  background: var(--success-soft);
+  border-color: rgba(47, 125, 87, 0.35);
+}
+.pc-modal-actions {
+  margin-top: 16px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.btn-danger-sm {
+  background: var(--danger);
+  color: #fff;
+  padding: 8px 13px;
+  border-radius: 8px;
+  border: none;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.pc-cap-banner {
+  position: fixed;
+  top: 16px;
+  right: 20px;
+  z-index: 150;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1.5px solid var(--accent);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
 .hidden { display: none !important; }
 
 @keyframes pulse {
