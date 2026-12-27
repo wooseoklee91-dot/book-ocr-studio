@@ -2387,13 +2387,39 @@ def _dedupe_consecutive_pages(per_page_md: List[str]) -> List[str]:
     return cleaned
 
 
+_DECORATIVE_BANNER_RE = re.compile(
+    r"^[\sXx\*·•✿❀─—\-~|/\\_()\[\]{}<>\"'.,:;+=]*?"
+    r"(?:chap[tl1if]er|chapt[ae]r|p\s*a\s*r\s*t|section|prologue|epilogue|제\s*\d+\s*[장부편]|0?\d{1,2}\.?)"
+    r"[\sXx\*·•✿❀─—\-~|/\\_()\[\]{}<>\"'.,:;+=]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_decorative_heading_banner(line: str) -> bool:
+    s = (line or "").strip()
+    if not s or len(s) > 36:
+        return False
+    return bool(_DECORATIVE_BANNER_RE.match(s))
+
+
+def _strip_heading_prefix_loose(text: str) -> str:
+    s = _strip_toc_prefix(text or "").strip()
+    s = re.sub(
+        r"^(?:p\s*a\s*r\s*t|chap[tl1if]er|chapt[ae]r|section)\s*[:.\-·]?\s*",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    ).strip()
+    return s
+
+
 def _inject_structured_headings_into_page(
     page_md: str,
     page_headings: List[Dict[str, Any]],
 ) -> str:
     """
     Strip bogus OCR '#' markers on a page and inject authoritative structured TOC headings
-    at their matching lines (consuming wrapped 2nd heading lines so no fragments remain).
+    at their matching lines (consuming wrapped 2nd heading lines and decorative chapter/part banners).
     """
     raw = _strip_viewer_footers_text(page_md or "")
     lines = [re.sub(r"^#{1,3}\s*", "", ln).strip() for ln in raw.splitlines()]
@@ -2408,14 +2434,19 @@ def _inject_structured_headings_into_page(
     heading_at_line: Dict[int, List[Dict[str, Any]]] = {}
 
     for h in page_headings:
-        core = _strip_toc_prefix(h["title"])
+        core = _strip_heading_prefix_loose(h["title"])
         best_i = None
         best_consume = 1
         best_sim = 0.0
         for i in range(len(lines)):
             if i in used_line_idx:
                 continue
-            sim1 = max(_title_similarity(h["title"], lines[i]), _title_similarity(core, lines[i]))
+            l_loose = _strip_heading_prefix_loose(lines[i])
+            sim1 = max(
+                _title_similarity(h["title"], lines[i]),
+                _title_similarity(core, lines[i]),
+                _title_similarity(core, l_loose) if l_loose else 0.0,
+            )
             # Guard: only consume lines that aren't long body paragraphs
             if sim1 > best_sim and len(lines[i]) <= len(h["title"]) + 24:
                 best_sim = sim1
@@ -2424,7 +2455,12 @@ def _inject_structured_headings_into_page(
             if i + 1 < len(lines) and (i + 1) not in used_line_idx:
                 combo = lines[i] + " " + lines[i + 1]
                 if len(combo) <= len(h["title"]) + 24:
-                    sim2 = max(_title_similarity(h["title"], combo), _title_similarity(core, combo))
+                    c_loose = _strip_heading_prefix_loose(combo)
+                    sim2 = max(
+                        _title_similarity(h["title"], combo),
+                        _title_similarity(core, combo),
+                        _title_similarity(core, c_loose) if c_loose else 0.0,
+                    )
                     if sim2 > best_sim + 0.04:
                         best_sim = sim2
                         best_i = i
@@ -2433,12 +2469,28 @@ def _inject_structured_headings_into_page(
             heading_at_line.setdefault(best_i, []).append(h)
             for k in range(best_i, best_i + best_consume):
                 used_line_idx.add(k)
+            # Also drop decorative banner lines immediately above (up to 3) or 1 line below
+            for k in range(max(0, best_i - 3), best_i):
+                if k not in used_line_idx and _is_decorative_heading_banner(lines[k]):
+                    used_line_idx.add(k)
+            below = best_i + best_consume
+            if below < len(lines) and below not in used_line_idx and _is_decorative_heading_banner(lines[below]):
+                used_line_idx.add(below)
         else:
             unmatched_headings.append(h)
 
     # Prepend any heading whose OCR text was completely missing/garbled on this page
     for h in unmatched_headings:
         output_lines.append(f"{'#' * int(h['level'])} {h['title']}")
+        core = _strip_heading_prefix_loose(h["title"])
+        for k in range(min(4, len(lines))):
+            if k in used_line_idx:
+                continue
+            l_loose = _strip_heading_prefix_loose(lines[k])
+            if _is_decorative_heading_banner(lines[k]) or (
+                l_loose and len(lines[k]) <= 80 and _title_similarity(core, l_loose) >= 0.78
+            ):
+                used_line_idx.add(k)
 
     for i, ln in enumerate(lines):
         if i in heading_at_line:
@@ -2566,6 +2618,24 @@ def clean_korean_markdown(
             merged_blocks[-1] = ("para", _join_korean_seam(merged_blocks[-1][1], text, kiwi=kiwi))
         else:
             merged_blocks.append((kind, text))
+
+    # 3b) Safety net: drop decorative chapter/part OCR noise & duplicate heading echoes next to '#' headings
+    cleaned_blocks: List[Tuple[str, str]] = []
+    n_mb = len(merged_blocks)
+    for idx_b, (kind, text) in enumerate(merged_blocks):
+        if kind == "para":
+            prev_is_h = bool(idx_b > 0 and merged_blocks[idx_b - 1][0] == "struct" and merged_blocks[idx_b - 1][1].lstrip().startswith("#"))
+            next_is_h = bool(idx_b + 1 < n_mb and merged_blocks[idx_b + 1][0] == "struct" and merged_blocks[idx_b + 1][1].lstrip().startswith("#"))
+            if (prev_is_h or next_is_h) and _is_decorative_heading_banner(text):
+                continue
+            if prev_is_h and len(text) <= 80:
+                prev_title = re.sub(r"^#{1,6}\s*", "", merged_blocks[idx_b - 1][1].strip())
+                p_core = _strip_heading_prefix_loose(prev_title)
+                t_core = _strip_heading_prefix_loose(text)
+                if p_core and t_core and _title_similarity(p_core, t_core) >= 0.78:
+                    continue
+        cleaned_blocks.append((kind, text))
+    merged_blocks = cleaned_blocks
 
     # 4) Legacy ID-based heading level override (only when structured_toc wasn't used)
     if structured_toc is None:
