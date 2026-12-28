@@ -79,19 +79,29 @@ def _book_dir(book_name: str) -> str:
     return full
 
 
-def _get_git_commit() -> str:
+_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+_GIT_COMMIT_CACHE: Optional[str] = None
+
+
+def _get_git_commit(refresh: bool = False) -> str:
+    global _GIT_COMMIT_CACHE
+    if _GIT_COMMIT_CACHE is not None and not refresh:
+        return _GIT_COMMIT_CACHE
     try:
         res = subprocess.run(
             ["git", "-C", SCRIPT_DIR, "rev-parse", "--short", "HEAD"],
             capture_output=True,
             text=True,
             timeout=3,
+            creationflags=_NO_WINDOW,
         )
         if res.returncode == 0:
-            return res.stdout.strip()
+            _GIT_COMMIT_CACHE = res.stdout.strip()
+            return _GIT_COMMIT_CACHE
     except Exception:
         pass
-    return "local"
+    _GIT_COMMIT_CACHE = "local"
+    return _GIT_COMMIT_CACHE
 
 
 def _get_openvino_devices() -> List[str]:
@@ -137,7 +147,7 @@ def _read_book_summary(name: str) -> Optional[Dict[str, Any]]:
         job = dict(_JOBS.get(name) or {})
 
     is_running = bool(job.get("running"))
-    has_outputs = os.path.isfile(struct_pdf) and os.path.isfile(epub_path) and os.path.isfile(md_path)
+    has_outputs = os.path.isfile(struct_pdf)
     if is_running:
         status = "running"
     elif job.get("stage") == "error":
@@ -693,12 +703,13 @@ def api_git_pull() -> Dict[str, Any]:
             capture_output=True,
             text=True,
             timeout=20,
+            creationflags=_NO_WINDOW,
         )
         msg = (res.stdout or res.stderr or "").strip()
         return {
             "ok": res.returncode == 0,
             "message": msg or "완료",
-            "git_commit": _get_git_commit(),
+            "git_commit": _get_git_commit(refresh=True),
         }
     except Exception as exc:
         return {"ok": False, "message": str(exc)}

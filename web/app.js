@@ -344,17 +344,20 @@ function renderWorkspace() {
   $('outputsSection').classList.toggle('hidden', !hasAnyOut);
   if (hasAnyOut) {
     const enc = encodeURIComponent(b.name);
+    $('dlPdf').classList.toggle('hidden', !b.outputs.pdf.exists);
     $('sizePdf').textContent = fmtBytes(b.outputs.pdf.size);
     $('dlPdf').href = `/api/books/${enc}/download/pdf`;
+    $('dlEpub').classList.toggle('hidden', !b.outputs.epub.exists);
     $('sizeEpub').textContent = fmtBytes(b.outputs.epub.size);
     $('dlEpub').href = `/api/books/${enc}/download/epub`;
+    $('dlMd').classList.toggle('hidden', !b.outputs.md.exists);
     $('sizeMd').textContent = fmtBytes(b.outputs.md.size);
     $('dlMd').href = `/api/books/${enc}/download/md`;
   }
 
   // TOC Studio
   const entries = b.heading_entries || [];
-  const showToc = b.status !== 'running' && (entries.length > 0 || (b.page_count > 0 && b.status === 'done'));
+  const showToc = b.status !== 'running' && (entries.length > 0 || (b.has_toc_meta && b.page_count > 0 && b.status === 'done'));
   $('tocStudio').classList.toggle('hidden', !showToc);
   if (showToc) {
     const srcBadge = $('tocSourceBadge');

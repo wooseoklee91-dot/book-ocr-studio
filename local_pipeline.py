@@ -451,12 +451,53 @@ def _encode_rgb_compact_page(
     return up.shape[1], up.shape[0], buf.getvalue()
 
 
+def _detect_full_color_book(input_pdf_path: str) -> Tuple[bool, float]:
+    """
+    Sample up to 12 interior pages (excluding cover) at <=360px to detect full-color
+    comics, artbooks, or picture books that should be preserved as crisp RGB PDFs only
+    (no deskew, no background whitening, no CCITT binarization, no OCR/EPUB).
+    """
+    import cv2
+
+    try:
+        doc = pymupdf.open(input_pdf_path)
+    except Exception:
+        return False, 0.0
+
+    try:
+        n_pages = len(doc)
+        if n_pages <= 1:
+            return False, 0.0
+        n_sample = min(12, n_pages - 1)
+        idxs = sorted({int(x) for x in np.linspace(1, n_pages - 1, n_sample)})
+        color_hits = 0
+        for idx in idxs:
+            page = doc[idx]
+            pw, ph = float(page.rect.width), float(page.rect.height)
+            zoom = min(1.0, 360.0 / max(1.0, max(pw, ph)))
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False)
+            rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+            hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+            vivid_ratio = float(((hsv[:, :, 1] > 38) & (hsv[:, :, 2] > 35)).mean())
+            if vivid_ratio >= 0.14:
+                color_hits += 1
+            del pix, rgb, hsv
+        fc_ratio = color_hits / float(max(1, len(idxs)))
+        return fc_ratio >= 0.45, fc_ratio
+    except Exception:
+        return False, 0.0
+    finally:
+        doc.close()
+        pymupdf.TOOLS.store_shrink(100)
+
+
 def _split_slice_worker(
-    args: Tuple[str, int, int, str, float, bool, int, int, int, int, int, bool, bool]
-) -> Tuple[int, List[Tuple[float, float, bytes]], int]:
+    args: Tuple[str, int, int, str, float, bool, int, int, int, int, int, bool, bool, bool]
+) -> Tuple[int, List[Tuple[float, float, bytes, int]], int]:
     """
     Top-level worker for Windows spawn: split a page range into uniform-size, deskewed,
-    margin-centered single-page JPEGs/CCITT-G4 TIFFs (fixing 90° outlier spreads automatically).
+    margin-centered single-page JPEGs/CCITT-G4 TIFFs (fixing 90° outlier spreads automatically),
+    or preserve full-color RGB pages losslessly at high JPEG quality when preserve_color_hq=True.
     """
     import cv2
 
@@ -474,6 +515,7 @@ def _split_slice_worker(
         target_h,
         majority_landscape,
         scan_mode,
+        preserve_color_hq,
     ) = args
     doc = pymupdf.open(input_pdf_path)
     base_zoom = render_dpi / 72.0
@@ -484,6 +526,13 @@ def _split_slice_worker(
     dropped_blanks = 0
 
     def _finalize_half(rgb_arr: np.ndarray, is_cover: bool, src_idx: int) -> Tuple[float, float, bytes, int]:
+        if preserve_color_hq:
+            hh, ww = rgb_arr.shape[:2]
+            bgr = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR)
+            ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+            if not ok:
+                raise RuntimeError("JPEG 인코딩 실패")
+            return (ww * 72.0 / 150.0, hh * 72.0 / 150.0, buf.tobytes(), src_idx)
         deskewed = rgb_arr if is_cover else _deskew_rgb_gentle(rgb_arr)
         normed = _normalize_page_canvas(deskewed, target_w, target_h, is_cover=is_cover)
         _, _, img_bytes = _encode_rgb_compact_page(
@@ -600,6 +649,7 @@ def split_spread_pdf_parallel(
     max_side_px: int = 1600,
     workers: int = 8,
     scan_mode: bool = False,
+    preserve_color_hq: bool = False,
     progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[str, int]:
     """Split a captured 2-page-spread PDF into uniform-size, deskewed, centered single pages."""
@@ -641,7 +691,10 @@ def split_spread_pdf_parallel(
     else:
         target_w = int(max(1050, min(max_side_px, round(med_h * med_aspect))))
         target_h = int(max(680, min(max_side_px, round(target_w / max(0.5, med_aspect)))))
-    print(f"📐 페이지 규격 통일: {target_w}×{target_h}px (기울기 보정 · 여백 중앙 정렬, 가로 양면={majority_landscape})")
+    if preserve_color_hq:
+        print(f"🎨 풀컬러 원본 보존 분할: 최대 {max_side_px}px, JPEG Q{jpeg_quality} (색감/화질/비율 그대로 유지)")
+    else:
+        print(f"📐 페이지 규격 통일: {target_w}×{target_h}px (기울기 보정 · 여백 중앙 정렬, 가로 양면={majority_landscape})")
 
     eff_workers = max(1, min(workers, total_src))
     slice_size = max(1, (total_src + eff_workers - 1) // eff_workers)
@@ -660,6 +713,7 @@ def split_spread_pdf_parallel(
             target_h,
             majority_landscape,
             scan_mode,
+            preserve_color_hq,
         )
         for s in range(0, total_src, slice_size)
     ]
@@ -3882,6 +3936,35 @@ def process_book(
             progress_cb(payload)
 
     split_pdf = os.path.join(book_dir, f"{base}_split.pdf")
+    is_full_color, fc_ratio = _detect_full_color_book(input_pdf_path)
+    if is_full_color:
+        print(
+            f"🎨 풀컬러 도서(만화/화보) 자동 감지 (컬러 페이지 {fc_ratio * 100:.0f}%) "
+            f"→ 원본 화질·색감 보존 PDF 전용 모드로 변환합니다 (OCR/EPUB 생략)"
+        )
+        _emit("split", 5.0, f"풀컬러 도서 감지 ({fc_ratio * 100:.0f}%) — 원본 화질·색감 보존 PDF 생성 중...")
+        if not (resume and os.path.exists(split_pdf) and os.path.getsize(split_pdf) > 0):
+            split_spread_pdf_parallel(
+                input_pdf_path,
+                split_pdf,
+                split_mode=split_mode,
+                skip_blank=skip_blank,
+                render_dpi=max(effective_dpi, 200),
+                jpeg_quality=92,
+                max_side_px=2400,
+                workers=workers,
+                scan_mode=False,
+                preserve_color_hq=True,
+                progress_cb=progress_cb,
+            )
+        struct_pdf = os.path.join(book_dir, f"{base}_structured.pdf")
+        build_structured_pdf(split_pdf, [], struct_pdf, book_title=base)
+        total_sec = round(time.time() - t_total, 1)
+        print(f"🎉 [{base}] 풀컬러 원본 화질 PDF 완료! 소요 시간: {total_sec}초")
+        print(f"   - PDF: {struct_pdf}")
+        _emit("done", 100.0, f"풀컬러 원본 화질 PDF 완료! ({total_sec}초)")
+        return {"pdf": struct_pdf}
+
     if resume and os.path.exists(split_pdf) and os.path.getsize(split_pdf) > 0:
         print(f"⏭️ 기존 분할 PDF 재사용: {split_pdf}")
         _emit("split", 15.0, "기존 분할 PDF 재사용")
