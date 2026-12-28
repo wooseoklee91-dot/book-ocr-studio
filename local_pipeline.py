@@ -1080,6 +1080,9 @@ def _rapidocr_output_to_markdown(
         is_margin = (yc < page_height * 0.06) or (yc > page_height * 0.94)
         if is_margin and (re.fullmatch(r"[\d\-\s/·|]+", txt) or len(txt) <= 18):
             continue
+        is_viewer_band = (yc < page_height * 0.08) or (yc > page_height * 0.90)
+        if is_viewer_band and (re.search(r"\b\d{1,3}\s*%", txt) or re.search(r"\b\d{1,4}\s*/\s*\d{1,4}\b", txt)):
+            continue
 
         items.append({"x0": x0, "x1": x1, "y0": y0, "y1": y1, "yc": yc, "h": h, "text": txt})
 
@@ -1630,7 +1633,13 @@ _TOC_HEADER_LINE_RE = re.compile(
 def _strip_viewer_footers_text(text: str) -> str:
     if not text:
         return ""
-    return _VIEWER_FOOTER_INLINE_RE.sub("", text).strip()
+    cleaned_lines: List[str] = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s and _VIEWER_FOOTER_RE.match(s):
+            continue
+        cleaned_lines.append(_VIEWER_FOOTER_INLINE_RE.sub("", ln).rstrip())
+    return "\n".join(cleaned_lines).strip()
 
 
 def _char_bigrams(s: str) -> set:
@@ -2430,7 +2439,9 @@ def review_toc_with_gemini(
 _KO_PARTICLE_START_RE = re.compile(
     r"^(고|며|면|서|지만|는데|은데|는데도|니다|습니다|ㅂ니다|신다|한다|된다|이다|었다|았다|였다|은|는|이|가|을|를|의|에|에서|에게|로|으로|와|과|도|만|까지|부터|처럼|보다|라고|다고|다고도|이며|이고)"
 )
-_VIEWER_FOOTER_RE = re.compile(r"^\s*[ⓘiI1l]?\s*\d{1,3}\s*%\s*/.*$")
+_VIEWER_FOOTER_RE = re.compile(
+    r"^\s*(?:[ⓘiI1l]?\s*\d{1,3}\s*%(?:\s*[/|·\-]\s*.{0,80}|\s*(?!(?:(?:의|가|은|는|을|를|로|와|과|도|만|에|에서|씩)(?:\s|$)|이상|이하|미만|초과|정도|가량|할인|상승|하락|증가|감소|수준|비율|확률|만큼))[^.?!]{1,60})?|\d{1,4}\s*/\s*\d{1,4})\s*$"
+)
 _STANDALONE_PAGENUM_RE = re.compile(r"^\s*[-·|/\[\]()\d\s]{1,10}\s*$")
 _SENTENCE_END_RE = re.compile(r'[.?!…"\'”’)\]:;]\s*$')
 _HANGUL_END_RE = re.compile(r"[가-힣]$")
@@ -2761,6 +2772,25 @@ def clean_korean_markdown(
     # 1) Deduplicate accidentally repeated screenshot pages
     pages_work = _dedupe_consecutive_pages(per_page_md)
 
+    # 1b) Book-wide statistics: detect repeating running headers / footers (>=3 pages, <=40 chars)
+    edge_counts: Dict[str, int] = {}
+    for page_md in pages_work:
+        if not page_md:
+            continue
+        non_empty = [ln.strip() for ln in page_md.splitlines() if ln.strip()]
+        if not non_empty:
+            continue
+        candidates = {non_empty[0]}
+        if len(non_empty) > 1:
+            candidates.add(non_empty[-1])
+        for cand in candidates:
+            c_clean = re.sub(r"^#{1,3}\s*", "", cand).strip()
+            if 0 < len(c_clean) <= 40:
+                norm_k = _norm_title_key(c_clean)
+                if norm_k:
+                    edge_counts[norm_k] = edge_counts.get(norm_k, 0) + 1
+    repeating_edge_keys = {k for k, cnt in edge_counts.items() if cnt >= 3}
+
     # 2) If authoritative structured_toc is given, strip raw OCR '#' markers and inject clean headings per page
     headings_by_page: Dict[int, List[Dict[str, Any]]] = {}
     if structured_toc is not None:
@@ -2774,12 +2804,30 @@ def clean_korean_markdown(
         if not page_md:
             continue
         pnum = p_idx + 1
+        page_headings = headings_by_page.get(pnum, [])
+
+        # Ghost watermark page guard: <=3 non-space chars, no assigned heading, not a Roman numeral
+        raw_no_ws = re.sub(r"\s+", "", _strip_viewer_footers_text(page_md))
+        if not page_headings and len(raw_no_ws) <= 3 and not _ROMAN_DIVIDER_RE.match(raw_no_ws):
+            continue
+
         if structured_toc is not None:
-            page_text = _inject_structured_headings_into_page(page_md, headings_by_page.get(pnum, []))
+            page_text = _inject_structured_headings_into_page(page_md, page_headings)
         else:
             page_text = _strip_viewer_footers_text(page_md)
 
-        lines = page_text.splitlines()
+        # Strip repeating running header/footer on first/last non-empty lines of the page
+        raw_lines = page_text.splitlines()
+        non_empty_idxs = [li for li, ln in enumerate(raw_lines) if ln.strip()]
+        if non_empty_idxs:
+            edge_idxs = {non_empty_idxs[0], non_empty_idxs[-1]}
+            for li in sorted(edge_idxs, reverse=True):
+                s = raw_lines[li].strip()
+                if s.startswith("#"):
+                    continue
+                if _VIEWER_FOOTER_RE.match(s) or _norm_title_key(s) in repeating_edge_keys:
+                    raw_lines[li] = ""
+        lines = raw_lines
         cur_para: List[str] = []
 
         def flush_para():
@@ -3014,6 +3062,15 @@ def build_epub_from_markdown(
       letter-spacing: 0.45em;
       opacity: 0.7;
     }
+    .part-divider {
+      text-align: center;
+      padding: 18vh 1em 4em;
+    }
+    .part-divider h1 {
+      border-bottom: none;
+      font-size: 1.65em;
+      margin-bottom: 0.8em;
+    }
     blockquote {
       border-left: 3px solid rgba(128, 128, 128, 0.45);
       padding-left: 0.9em;
@@ -3118,6 +3175,11 @@ def build_epub_from_markdown(
                 sub_links.append((h2_lnk, h3_list) if h3_list else h2_lnk)
             else:
                 sub_links.append(grp)
+
+        # Style short Part divider / epigraph pages as centered cards instead of sparse top-aligned text
+        plain_sec_body = re.sub(r"^#{1,3}\s+.*$", "", sec, count=1, flags=re.MULTILINE).strip()
+        if sec_level == 1 and len(plain_sec_body) <= 250:
+            body_html = f'<div class="part-divider">{body_html}</div>'
 
         chap = epub.EpubHtml(title=chap_title, file_name=chap_file, lang=lang)
         chap.content = (
