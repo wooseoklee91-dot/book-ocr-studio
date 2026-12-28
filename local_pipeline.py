@@ -2748,6 +2748,10 @@ def _clean_inline_hanja_ascii_noise(text: str) -> str:
 
 _SCENE_BREAK_RE = re.compile(r"^[\*\u2217·•─—\-](?:\s*[\*\u2217·•─—\-]){2,}$")
 _ROMAN_DIVIDER_RE = re.compile(r"^(?:I|II|III|IV|V|VI|VII|VIII|IX|X)$")
+_PHOTO_HALLUCINATION_TOKEN_RE = re.compile(
+    r"(?<!\w)(?=[A-Za-z0-9]*([A-Za-z])\1{2,})(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{4,}(?!\w)"
+)
+_STANDALONE_ICON_NOISE_RE = re.compile(r"^[A-Za-z\d\W_]{1,2}$")
 
 
 def _is_structural_md_line(line: str) -> bool:
@@ -2855,6 +2859,8 @@ def clean_korean_markdown(
                 flush_para()
                 blocks.append(("scene_num", stripped))
                 continue
+            if _PHOTO_HALLUCINATION_TOKEN_RE.fullmatch(stripped) or _STANDALONE_ICON_NOISE_RE.match(stripped):
+                continue
             if _STANDALONE_PAGENUM_RE.match(stripped) and not re.match(r"^\d+[.)]\s", stripped):
                 continue
             if _is_structural_md_line(raw_line):
@@ -2882,6 +2888,10 @@ def clean_korean_markdown(
     n_mb = len(merged_blocks)
     for idx_b, (kind, text) in enumerate(merged_blocks):
         if kind == "para":
+            text = _PHOTO_HALLUCINATION_TOKEN_RE.sub("", text)
+            text = re.sub(r"[ \t]{2,}", " ", text).strip()
+            if not text or _STANDALONE_ICON_NOISE_RE.match(text):
+                continue
             prev_is_h = bool(idx_b > 0 and merged_blocks[idx_b - 1][0] == "struct" and merged_blocks[idx_b - 1][1].lstrip().startswith("#"))
             next_is_h = bool(idx_b + 1 < n_mb and merged_blocks[idx_b + 1][0] == "struct" and merged_blocks[idx_b + 1][1].lstrip().startswith("#"))
             if (prev_is_h or next_is_h) and _is_decorative_heading_banner(text):
